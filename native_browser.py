@@ -1250,6 +1250,9 @@ class BrowserWindow(QWidget):
         except Exception:
             host = ""
         target_host = (host or self._current_host or "site").lower()
+        if not hasattr(self, "_cert_error_hosts"):
+            self._cert_error_hosts = set()
+        self._cert_error_hosts.add(target_host)
         try:
             self.security_indicator.setText("!  CERTIFICADO")
             self.security_indicator.setStyleSheet("color: #FF6B6B; background: transparent;")
@@ -1258,6 +1261,7 @@ class BrowserWindow(QWidget):
                 " · Clique para ver último aviso · Ctrl + setas move este indicador"
             )
             self.site_identity.adjustSize()
+            self.position_chrome()
         except Exception:
             pass
         try:
@@ -1302,8 +1306,16 @@ class BrowserWindow(QWidget):
             self._current_host = norm_host
         scheme = url.scheme().lower()
         self.site_host_label.setText(host or "Nova guia")
-        # Atualizar indicador de segurança
-        if scheme == "https":
+        # Atualizar indicador de segurança (preserva aviso vermelho quando o host teve erro de certificado)
+        cert_hosts = getattr(self, "_cert_error_hosts", set())
+        if scheme == "https" and norm_host in cert_hosts:
+            self.security_indicator.setText("!  CERTIFICADO")
+            self.security_indicator.setStyleSheet("color: #FF6B6B; background: transparent;")
+            self.site_identity.setToolTip(
+                "Erro de certificado: a conexao NAO e confiavel. A navegacao foi rejeitada."
+                " · Clique para ver último aviso · Ctrl + setas move este indicador"
+            )
+        elif scheme == "https":
             self.security_indicator.setText("●  HTTPS")
             self.security_indicator.setStyleSheet("color: #7FE0AA; background: transparent;")
             self.site_identity.setToolTip("Conexao HTTPS. Isso protege o transporte, mas nao garante que o site seja legítimo. · Clique para ver último aviso · Ctrl + setas move este indicador")
