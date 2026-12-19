@@ -696,7 +696,8 @@ class BrowserWindow(QWidget):
         )
         self.panel_scroll.viewport().setStyleSheet("background: transparent;")
         self.panel_content = QWidget()
-        self.panel_content.setStyleSheet("background: transparent;")
+        self.panel_content.setObjectName("panelContent")
+        self.panel_content.setStyleSheet("#panelContent { background: transparent; }")
         self.panel_scroll.setWidget(self.panel_content)
         panel_outer.addWidget(self.panel_scroll)
 
@@ -716,16 +717,30 @@ class BrowserWindow(QWidget):
         pl_layout.addWidget(subtitle)
         pl_layout.addSpacing(10)
 
-        # Address / search bar
+        # Address / search bar (explicit contrast so parent stylesheet never washes out typing)
         self.address = QLineEdit()
         self.address.setPlaceholderText("Pesquisar ou acessar site")
         self.address.setFont(font(10))
         self.address.setMinimumHeight(36)
         self.address.setFrame(False)
+        self.address.setStyleSheet(
+            "QLineEdit {"
+            "  background-color: #0F1A26;"
+            "  color: #F5F8FC;"
+            "  border: 1px solid rgba(196, 208, 219, 90);"
+            "  border-radius: 8px;"
+            "  padding: 6px 10px;"
+            "  selection-background-color: #2563EB;"
+            "  selection-color: #FFFFFF;"
+            "}"
+            "QLineEdit:focus {"
+            "  border: 1px solid #38BDF8;"
+            "}"
+        )
         palette = self.address.palette()
-        palette.setColor(QPalette.ColorRole.Base, QColor(255, 255, 255, 238))
-        palette.setColor(QPalette.ColorRole.Text, QColor(24, 39, 52))
-        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(83, 101, 116))
+        palette.setColor(QPalette.ColorRole.Base, QColor("#0F1A26"))
+        palette.setColor(QPalette.ColorRole.Text, QColor("#F5F8FC"))
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#94A3B8"))
         self.address.setPalette(palette)
         self.address.returnPressed.connect(self.navigate)
         pl_layout.addWidget(self.address)
