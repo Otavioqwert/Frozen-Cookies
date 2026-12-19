@@ -10,13 +10,12 @@ ficam cifrados com uma chave mestra protegida pelo **DPAPI do Windows (`CurrentU
 
 ## Início rápido (plug-and-play)
 
-Baixe o `FrozenCookies-Windows-x64.zip` na aba **Actions** do GitHub (ou compile
-localmente) e dê duplo clique nos atalhos da pasta:
+Baixe o `FrozenCookies-Windows-x64.zip` na aba **Releases** (ou em **Actions**, para o build mais recente de `main`) e dê duplo clique nos atalhos da pasta:
 
 | Arquivo | O que faz |
 |---------|-----------|
 | `Iniciar Frozen Cookies.cmd` | Abre o executável portátil (ou o Launcher, se o build ainda não existir). |
-| `Abrir Launcher.cmd` | Abre a interface visual (`launcher.py`) para integridade, instalação e inicialização. |
+| `Abrir Launcher.cmd` | Abre a interface visual (`launcher.py`) para integridade, codecs opcionais, instalação e inicialização. |
 | `Instalar e Compilar.cmd` | Instala dependências, limpa legados, roda `--selftest` e compila `dist\FrozenCookies\FrozenCookies.exe`. |
 | `Criar Atalho Desktop.cmd` | Cria o atalho `Frozen Cookies.lnk` na Área de Trabalho com o ícone `frozen_cookies.ico`. |
 
@@ -28,22 +27,27 @@ localmente) e dê duplo clique nos atalhos da pasta:
   Sem a chave, os cookies não são decifrados. Não há exportação ou portabilidade entre PCs.
 - **Fail-closed**: se `master.key` estiver ausente/corrompida e existirem `.lzma`,
   uma chave nova não é criada automaticamente.
-- **Navegação**: apenas `http`/`https`; pop-ups criados por scripts são bloqueados;
-  downloads são cancelados por padrão; permissões (câmera, microfone, localização,
-  notificações etc.) são negadas por padrão; erros de certificado são rejeitados e
-  sinalizados no indicador visual.
+- **Navegação e identidade**: apenas `http`/`https`; pop-ups criados por scripts são bloqueados;
+  permissões (câmera, microfone, localização, notificações etc.) são negadas por padrão;
+  erros de certificado são rejeitados e mantêm o selo vermelho `! CERTIFICADO`;
+  o toast de segurança tem anti-spam por host/evento e pode ser reexibido clicando no selo HTTP(S).
+- **WebGL em memória por domínio**: fica `BLOQUEADO` por padrão; ao liberar, vale apenas em memória para o host atual e volta a bloquear ao trocar de domínio (nada é persistido em disco).
+- **Downloads validados (`SecurityManager`)**: sem subprocesso externo (`curl`); sanitiza nome, alerta extensões de alto risco, dupla extensão e arquivos acima do limite; reescreve o stream NTFS `Zone.Identifier` (MotW) para `[ZoneTransfer]\r\nZoneId=3\r\n`, removendo `HostUrl`, `ReferrerUrl` e `HostIpAddress` sem apagar a proteção do SmartScreen.
+- **Verificação manual sem API keys**: ao concluir um download, a bolinha azul permanece ativa por +20 s e abre o gerenciador nativo com cópia rápida de **SHA-256**, links manuais confirmados (**VirusTotal**, **MalwareBazaar**, **Hybrid Analysis**) e botão local opcional **Verificar (Defender)** (`MpCmdRun.exe`).
+- **Codecs de vídeo (limitação conhecida)**: os wheels PyPI de `PySide6`/`QtWebEngine` trazem apenas codecs abertos (`VP9`, `AV1`, `WebM`, `Opus`), sem `H.264/MP4`, `AAC` nem Widevine DRM. O `launcher.py` inclui a aba **Codecs (opcional)** (desativada por padrão) para apontar uma pasta FFmpeg/codecs, flags do Chromium ou player externo (ex.: `vlc.exe` / `mpv.exe`) — detectando ferramentas inclusive fora do `PATH`.
 - **Senhas**: o navegador não armazena senhas de formulário em disco — apenas cookies de sessão (conforme a categoria escolhida) podem manter logins ativos enquanto o site os aceitar.
 - **Limite real**: protege bem contra leitura casual em disco ou cópia da pasta para
   outro PC, mas **não** contra código malicioso já rodando dentro da mesma sessão
   logada do Windows (limite comum a navegadores locais). HTTPS protege o transporte,
   não prova que o site é legítimo.
 
-## Build automático (GitHub Actions)
+## Build automático e Releases (GitHub Actions)
 
 Todo `push` em `main` executa `.github/workflows/build-windows.yml` em `windows-latest`:
 instala `requirements.txt`, roda `core.py --selftest` e `tests/run_offline_checks.py`
 em modo offscreen, compila com `--icon frozen_cookies.ico` e publica o artefato
-`FrozenCookies-Windows-x64.zip`.
+`FrozenCookies-Windows-x64.zip`. Ao criar uma tag `v*` (ex.: `git tag v0.1.0 && git push origin v0.1.0`),
+o workflow também publica automaticamente uma **GitHub Release** com o `.zip` anexado.
 
 ## Licença
 
