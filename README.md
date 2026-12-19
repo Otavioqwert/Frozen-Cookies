@@ -32,10 +32,7 @@ localmente) e dê duplo clique nos atalhos da pasta:
   downloads são cancelados por padrão; permissões (câmera, microfone, localização,
   notificações etc.) são negadas por padrão; erros de certificado são rejeitados e
   sinalizados no indicador visual.
-- **Senhas e artefatos legados**: o armazenamento de credenciais de formulário
-  (`salvar_credencial` / `*.enc`) e `salt.bin` foram descontinuados por risco de
-  exposição local. Use `cookie_manager.limpar_artefatos_legados()` (ou
-  `core.py --cleanup-legacy`) para remover resíduos legados.
+- **Senhas**: o navegador não armazena senhas de formulário em disco — apenas cookies de sessão (conforme a categoria escolhida) podem manter logins ativos enquanto o site os aceitar.
 - **Limite real**: protege bem contra leitura casual em disco ou cópia da pasta para
   outro PC, mas **não** contra código malicioso já rodando dentro da mesma sessão
   logada do Windows (limite comum a navegadores locais). HTTPS protege o transporte,
