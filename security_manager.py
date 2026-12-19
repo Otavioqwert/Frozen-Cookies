@@ -36,6 +36,37 @@ WINDOWS_RESERVED_NAMES = frozenset({
 
 _INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+AD_TRACKER_DOMAINS = frozenset({
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "amazon-adsystem.com",
+    "taboola.com",
+    "outbrain.com",
+    "criteo.com",
+    "scorecardresearch.com",
+    "hotjar.com",
+    "clarity.ms",
+})
+
+
+def load_blocklist_file(path: str | Path) -> set[str]:
+    """Read an optional local blocklist.txt (one domain per line, # comments)."""
+    domains: set[str] = set()
+    p = Path(path)
+    if not p.is_file():
+        return domains
+    try:
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            item = line.split("#", 1)[0].strip().lower().lstrip("*.")
+            if item and "." in item and " " not in item:
+                domains.add(item.rstrip("."))
+    except OSError:
+        pass
+    return domains
+
 
 def normalize_host(value: str | None) -> str:
     return (value or "").strip().lower().rstrip(".")
@@ -103,6 +134,31 @@ class SecurityManager:
         self.warn_size_mb: int = max(1, int(warn_size_mb))
         self.show_download_dot: bool = True
         self.downloads: list[dict[str, Any]] = []
+        self.adblock_enabled: bool = True
+        self.blocked_requests_count: int = 0
+        self.extra_blocked_domains: set[str] = set()
+
+    # ── Lightweight ad/tracker blocker (in memory + optional blocklist.txt) ─
+    def load_extra_blocklist(self, path: str | Path) -> int:
+        self.extra_blocked_domains = load_blocklist_file(path)
+        return len(self.extra_blocked_domains)
+
+    def should_block_host(self, host: str | None) -> bool:
+        if not self.adblock_enabled:
+            return False
+        h = normalize_host(host)
+        if not h:
+            return False
+        parts = h.split(".")
+        for i in range(len(parts) - 1):
+            candidate = ".".join(parts[i:])
+            if candidate in AD_TRACKER_DOMAINS or candidate in self.extra_blocked_domains:
+                return True
+        return False
+
+    def record_blocked_request(self) -> int:
+        self.blocked_requests_count += 1
+        return self.blocked_requests_count
 
     # ── WebGL per-domain (in memory only) ─────────────────────────────────
     def should_allow_webgl(self, host: str | None) -> bool:

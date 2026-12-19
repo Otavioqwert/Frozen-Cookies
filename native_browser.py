@@ -35,6 +35,7 @@ from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import (
     QWebEngineDownloadRequest, QWebEnginePage, QWebEngineProfile,
     QWebEngineScript, QWebEngineSettings,
+    QWebEngineUrlRequestInfo, QWebEngineUrlRequestInterceptor,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
@@ -612,6 +613,48 @@ def find_external_player() -> str | None:
     return None
 
 
+AD_COSMETIC_CSS = (
+    "ins.adsbygoogle, .adsbygoogle, [id^='google_ads_'], [id^='div-gpt-ad'], "
+    ".taboola, .outbrain, [data-ad-slot], [data-ad-client], "
+    "iframe[src*='doubleclick.net'], iframe[src*='googlesyndication.com'] "
+    "{ display: none !important; visibility: hidden !important; pointer-events: none !important; }"
+)
+
+AD_COSMETIC_CSS_JS = f"""
+(() => {{
+  const STYLE_ID = "fc-cosmetic-adblock";
+  const CSS_TEXT = {AD_COSMETIC_CSS!r};
+  function apply() {{
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = CSS_TEXT;
+    (document.head || document.documentElement).appendChild(style);
+  }}
+  apply();
+  document.addEventListener("DOMContentLoaded", apply, {{ once: true }});
+}})();
+"""
+
+
+class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
+    """Bloqueador nativo leve de anúncios/trackers (sub-recursos apenas)."""
+
+    def __init__(self, security: SecurityManager, parent=None):
+        super().__init__(parent)
+        self.security = security
+
+    def interceptRequest(self, info: QWebEngineUrlRequestInfo):
+        if not self.security.adblock_enabled:
+            return
+        if info.resourceType() == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame:
+            return
+        host = info.requestUrl().host()
+        if self.security.should_block_host(host):
+            info.block(True)
+            self.security.record_blocked_request()
+
+
 class SecureWebPage(QWebEnginePage):
     """Subclasse que bloqueia esquemas nao-HTTP e avisa o usuario."""
     unsupported_video_clicked = Signal(str)
@@ -910,6 +953,9 @@ class BrowserWindow(QWidget):
 
         # ── Downloads (manual validation + MotW sanitization) ─────────────
         self.security = SecurityManager()
+        self.security.load_extra_blocklist(BASE / "blocklist.txt")
+        self.adblock_interceptor = AdBlockInterceptor(self.security, self)
+        self.profile.setUrlRequestInterceptor(self.adblock_interceptor)
         self._downloads_dialog = None
         self.add_label(pl_layout, "DOWNLOADS")
         self.downloads_button = self.add_button(pl_layout, "⤓  Downloads", self.open_downloads_manager)
@@ -929,6 +975,9 @@ class BrowserWindow(QWidget):
         self.webgl_button = self.add_button(pl_layout, "◰  WebGL: BLOQUEADO", self.toggle_webgl)
         self.external_player_button = self.add_button(
             pl_layout, "▸  Abrir no player externo", lambda: self._open_in_external_player()
+        )
+        self.adblock_button = self.add_button(
+            pl_layout, "⛨  Bloqueador: ATIVO", self.toggle_adblock
         )
         self.add_button(pl_layout, "⤢  Maximizar / restaurar", self.toggle_maximized)
         self.add_button(pl_layout, "Fechar programa", self.close, danger=True)
@@ -2116,6 +2165,45 @@ class BrowserWindow(QWidget):
         video_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
         video_script.setRunsOnSubFrames(True)
         self.page.scripts().insert(video_script)
+
+        self._adblock_script = QWebEngineScript()
+        self._adblock_script.setName("frozen-cookies-cosmetic-adblock")
+        self._adblock_script.setSourceCode(AD_COSMETIC_CSS_JS)
+        self._adblock_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        self._adblock_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self._adblock_script.setRunsOnSubFrames(True)
+        self.page.scripts().insert(self._adblock_script)
+
+    def _sync_adblock_label(self):
+        if not hasattr(self, "adblock_button") or not hasattr(self, "security"):
+            return
+        if self.security.adblock_enabled:
+            n = self.security.blocked_requests_count
+            suffix = f" ({n})" if n else ""
+            self.adblock_button.setText(f"⛨  Bloqueador: ATIVO{suffix}")
+        else:
+            self.adblock_button.setText("⛨  Bloqueador: OFF")
+
+    def toggle_adblock(self):
+        if not hasattr(self, "security"):
+            return
+        self.security.adblock_enabled = not self.security.adblock_enabled
+        enabled = self.security.adblock_enabled
+        if hasattr(self, "_adblock_script"):
+            scripts = self.page.scripts()
+            if enabled and not scripts.contains(self._adblock_script):
+                scripts.insert(self._adblock_script)
+            elif not enabled and scripts.contains(self._adblock_script):
+                scripts.remove(self._adblock_script)
+        if enabled:
+            self.page.runJavaScript(AD_COSMETIC_CSS_JS)
+            self.show_toast("Bloqueador de anúncios ativado.", level="ok", force=True)
+        else:
+            self.page.runJavaScript(
+                "var el = document.getElementById('fc-cosmetic-adblock'); if (el) el.remove();"
+            )
+            self.show_toast("Bloqueador de anúncios desativado.", level="warn", force=True)
+        self._sync_adblock_label()
 
     # ── Cookie persistence ───────────────────────────────────────────────
     def get_manager(self):
