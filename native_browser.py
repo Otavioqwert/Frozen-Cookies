@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from security_manager import SecurityManager, format_bytes
+from security_manager import SecurityManager, format_bytes, is_media_stream_url
 
 
 BASE = Path(__file__).resolve().parent
@@ -645,11 +645,15 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
         self.security = security
 
     def interceptRequest(self, info: QWebEngineUrlRequestInfo):
+        req_url = info.requestUrl()
+        url_str = req_url.toString()
+        if is_media_stream_url(url_str):
+            self.security.record_media_url(url_str)
         if not self.security.adblock_enabled:
             return
         if info.resourceType() == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame:
             return
-        host = info.requestUrl().host()
+        host = req_url.host()
         if self.security.should_block_host(host):
             info.block(True)
             self.security.record_blocked_request()
@@ -1300,9 +1304,10 @@ class BrowserWindow(QWidget):
 
         text = re.sub(r"\x1b\[[0-9;]*m", "", raw or "").strip()
         text = text.splitlines()[0] if text else ""
+        text = re.split(r";\s*please report this issue", text, maxsplit=1, flags=re.IGNORECASE)[0].strip()
         # Shorten huge Blogger/base64 IDs so the actual error reason fits in the toast.
         text = re.sub(r"[A-Za-z0-9_-]{32,}", lambda m: m.group(0)[:10] + "…" + m.group(0)[-4:], text)
-        return text[:200] or "yt-dlp não retornou URL de stream."
+        return text[:180] or "yt-dlp não retornou URL de stream."
 
     @staticmethod
     def _resolve_stream_with_ytdlp(url: str, fallback_url: str = "") -> tuple[list[str], str]:
@@ -1407,6 +1412,11 @@ class BrowserWindow(QWidget):
             return
         if self._is_direct_media_url(target):
             self._launch_player_urls(player, [target])
+            return
+        # Prefer a real stream URL captured directly from Chromium requests (bypasses broken yt-dlp extractors).
+        captured = self.security.get_latest_media_url() if hasattr(self, "security") else None
+        if captured:
+            self._launch_player_urls(player, [captured])
             return
         page_url = (self.view.url().toString() or "").strip()
         self.show_toast("Extraindo stream com yt-dlp…", level="info", force=True, duration_ms=10000)
@@ -2231,6 +2241,8 @@ class BrowserWindow(QWidget):
         norm_host = host.lower()
         prev_host = self._current_host
         host_changed = bool(norm_host) and (norm_host != prev_host)
+        if host_changed and hasattr(self, "security"):
+            self.security.clear_media_urls()
         if norm_host:
             self._current_host = norm_host
         scheme = url.scheme().lower()

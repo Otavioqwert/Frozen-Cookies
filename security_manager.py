@@ -72,6 +72,22 @@ def normalize_host(value: str | None) -> str:
     return (value or "").strip().lower().rstrip(".")
 
 
+def is_media_stream_url(url: str | None) -> bool:
+    """Detecta URLs diretas de stream de vídeo (.mp4/.m3u8/googlevideo videoplayback)."""
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return False
+    low = raw.lower()
+    path = low.split("?", 1)[0].split("#", 1)[0]
+    if path.endswith((".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov", ".flv", ".avi")):
+        return True
+    if "googlevideo.com/videoplayback" in low:
+        return True
+    if "mime=video" in low and "videoplayback" in low:
+        return True
+    return False
+
+
 def format_bytes(num_bytes: int) -> str:
     if num_bytes is None or num_bytes < 0:
         return "desconhecido"
@@ -137,6 +153,25 @@ class SecurityManager:
         self.adblock_enabled: bool = True
         self.blocked_requests_count: int = 0
         self.extra_blocked_domains: set[str] = set()
+        self.last_media_urls: list[str] = []
+
+    # ── In-memory media stream capture (bypasses broken yt-dlp extractors) ─
+    def record_media_url(self, url: str | None) -> None:
+        raw = (url or "").strip()
+        if not raw or not is_media_stream_url(raw):
+            return
+        # Deduplicate while keeping newest at the end (max 8 entries in memory).
+        if raw in self.last_media_urls:
+            self.last_media_urls.remove(raw)
+        self.last_media_urls.append(raw)
+        if len(self.last_media_urls) > 8:
+            del self.last_media_urls[:-8]
+
+    def get_latest_media_url(self) -> str | None:
+        return self.last_media_urls[-1] if self.last_media_urls else None
+
+    def clear_media_urls(self) -> None:
+        self.last_media_urls.clear()
 
     # ── Lightweight ad/tracker blocker (in memory + optional blocklist.txt) ─
     def load_extra_blocklist(self, path: str | Path) -> int:
