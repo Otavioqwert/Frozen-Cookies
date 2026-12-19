@@ -367,15 +367,18 @@ class BrowserWindow(QWidget):
         self.site_identity = GlassSurface(self, radius=10)
         # Prevent focus outline and accidental page scrolling
         self.site_identity.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.site_identity.setCursor(Qt.CursorShape.PointingHandCursor)
         identity_layout = QHBoxLayout(self.site_identity)
         identity_layout.setContentsMargins(10, 4, 10, 4)
         identity_layout.setSpacing(8)
         self.security_indicator = QLabel("●  LOCAL")
         self.security_indicator.setFont(font(9, True))
         self.security_indicator.setStyleSheet("color: #C4D0DB; background: transparent;")
+        self.security_indicator.setCursor(Qt.CursorShape.PointingHandCursor)
         self.site_host_label = QLabel("Nova guia")
         self.site_host_label.setFont(font(9))
         self.site_host_label.setStyleSheet("color: #F5F8FC; background: transparent;")
+        self.site_host_label.setCursor(Qt.CursorShape.PointingHandCursor)
         identity_layout.addWidget(self.security_indicator)
         identity_layout.addWidget(self.site_host_label)
         self.site_identity.setFixedHeight(34)
@@ -388,6 +391,31 @@ class BrowserWindow(QWidget):
         self._identity_anim = None
         self._view_key_pending = False
         self._view_key_token = 0
+
+        # Compact visual toast anchored below/above the HTTP(S) identity pill.
+        self.security_toast = GlassSurface(self, radius=9)
+        self.security_toast.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.security_toast.setCursor(Qt.CursorShape.PointingHandCursor)
+        toast_layout = QHBoxLayout(self.security_toast)
+        toast_layout.setContentsMargins(10, 5, 10, 5)
+        toast_layout.setSpacing(6)
+        self.toast_label = QLabel("")
+        self.toast_label.setFont(font(9))
+        self.toast_label.setWordWrap(True)
+        self.toast_label.setStyleSheet("color: #F5F8FC; background: transparent;")
+        self.toast_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        toast_layout.addWidget(self.toast_label)
+        self.security_toast.setMaximumWidth(420)
+        self.security_toast.hide()
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.setInterval(4500)
+        self._toast_timer.timeout.connect(self.security_toast.hide)
+        self._toast_seen_by_host = {}
+        self._last_toast_by_host = {}
+        self._current_host = ""
+        self._webgl_allowed_hosts = set()  # in-memory only; auto-reset per domain
 
         self.view.urlChanged.connect(self.url_changed)
         self.view.loadFinished.connect(lambda ok: None)  # no periodic refresh
@@ -570,6 +598,9 @@ class BrowserWindow(QWidget):
         if hasattr(self, "site_identity"):
             self._place_identity(animate=animate_identity)
             self.site_identity.raise_()
+        if hasattr(self, "security_toast") and self.security_toast.isVisible():
+            self._position_toast()
+            self.security_toast.raise_()
         # Compact panel docked together with the hamburger button
         if self._sandwich_anim is None:
             self.panel.setGeometry(panel)
@@ -655,6 +686,8 @@ class BrowserWindow(QWidget):
         if anim is not None:
             anim.deleteLater()
         self.site_identity.setGeometry(self._identity_geometry())
+        if hasattr(self, "security_toast") and self.security_toast.isVisible():
+            self._position_toast()
 
     def move_identity_by(self, dx, dy):
         """Move the identity pill, clamped inside the window."""
@@ -665,7 +698,73 @@ class BrowserWindow(QWidget):
         self._stop_identity_anim()
         self.site_identity.setGeometry(self._identity_geometry(point))
         self.site_identity.raise_()
+        if hasattr(self, "security_toast") and self.security_toast.isVisible():
+            self._position_toast()
+            self.security_toast.raise_()
+            self.panel.raise_()
+            self.toggle_surface.raise_()
         return True
+
+    def _position_toast(self):
+        """Place the security toast below or above site_identity based on its vertical position."""
+        if not hasattr(self, "security_toast") or not hasattr(self, "site_identity"):
+            return
+        pill = self._identity_geometry()
+        max_tw = min(420, max(190, self.width() - 16))
+        self.security_toast.setMaximumWidth(max_tw)
+        self.toast_label.setMaximumWidth(max(120, max_tw - 22))
+        self.toast_label.adjustSize()
+        hint = self.security_toast.sizeHint()
+        tw = min(max(hint.width(), 190), max_tw)
+        th = max(hint.height(), 30)
+        if pill.center().y() <= self.height() / 2:
+            ty = pill.bottom() + 6
+        else:
+            ty = pill.top() - th - 6
+        tx = min(max(pill.x(), 8), max(8, self.width() - tw - 8))
+        ty = min(max(ty, 8), max(8, self.height() - th - 8))
+        self.security_toast.setGeometry(tx, ty, tw, th)
+
+    def show_toast(self, message, event_key=None, level="info", force=False, host=None):
+        """Show a short-lived visual notice anchored to the HTTP(S) pill with per-host anti-spam."""
+        if not hasattr(self, "security_toast"):
+            return
+        target_host = (host or self._current_host or self.view.url().host() or "local").lower()
+        self._last_toast_by_host[target_host] = (message, level)
+        if event_key and not force:
+            seen = self._toast_seen_by_host.setdefault(target_host, set())
+            if event_key in seen:
+                return
+            seen.add(event_key)
+        colors = {
+            "warn": "#FFB454",
+            "danger": "#FF6B6B",
+            "ok": "#7FE0AA",
+            "info": "#C4D0DB",
+        }
+        color = colors.get(level, "#F5F8FC")
+        self.toast_label.setStyleSheet(f"color: {color}; background: transparent;")
+        self.toast_label.setText(message)
+        self._position_toast()
+        self.security_toast.show()
+        self.security_toast.raise_()
+        if hasattr(self, "panel"):
+            self.panel.raise_()
+        if hasattr(self, "toggle_surface"):
+            self.toggle_surface.raise_()
+        self._toast_timer.start(4500)
+
+    def _replay_host_toast(self):
+        """Re-show the last security notice for the current site when clicking the HTTP(S) pill."""
+        host = (self._current_host or self.view.url().host() or "local").lower()
+        saved = self._last_toast_by_host.get(host)
+        if saved:
+            msg, level = saved
+            self.show_toast(msg, level=level, force=True, host=host)
+            return
+        state = "ATIVO" if self._webgl_enabled else "BLOQUEADO"
+        level = "warn" if self._webgl_enabled else "info"
+        self.show_toast(f"Sem alertas em {host} · WebGL: {state}.", level=level, force=True, host=host)
 
     # ── Sandwich menu: dock corners + animated open/close ────────────────
 
@@ -980,6 +1079,21 @@ class BrowserWindow(QWidget):
                 return True
             if self._handle_identity_key(event):
                 return True
+        if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            if hasattr(self, "site_identity") and obj in (
+                self.site_identity,
+                self.security_indicator,
+                self.site_host_label,
+            ):
+                self._replay_host_toast()
+                return True
+            if hasattr(self, "security_toast") and obj in (
+                self.security_toast,
+                self.toast_label,
+            ):
+                self._toast_timer.stop()
+                self.security_toast.hide()
+                return True
         if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress, QEvent.Type.TouchBegin):
             target = obj
             while target is not None:
@@ -1002,10 +1116,18 @@ class BrowserWindow(QWidget):
             )
         except (AttributeError, TypeError):
             pass
+        host = (origin.host() or origin.toString() or "site").lower()
+        feat_name = getattr(feature, "name", str(feature))
         try:
-            print(f"[SECURITY] Permissao negada: {origin.host() or origin.toString()} feature={feature}")
+            print(f"[SECURITY] Permissao negada: {host} feature={feature}")
         except Exception:
             print("[SECURITY] Permissao negada")
+        self.show_toast(
+            f"Permissão negada em {host}: {feat_name}.",
+            event_key=f"perm:{feat_name}",
+            level="warn",
+            host=host,
+        )
 
     def on_download_requested(self, download):
         """Cancel downloads by default until an explicit native confirmation exists."""
@@ -1018,45 +1140,71 @@ class BrowserWindow(QWidget):
             download.cancel()
         except Exception:
             pass
+        label = name or "arquivo"
+        target_host = (host or self._current_host or "origem").lower()
         print(f"[SECURITY] Download bloqueado: {name or '(sem nome)'} de {host or '(origem desconhecida)'}")
+        self.show_toast(
+            f"Download bloqueado: {label}.",
+            event_key=f"dl:{label}",
+            level="warn",
+            host=target_host,
+        )
 
-    def toggle_webgl(self):
-        """Exige confirmação explícita antes de ativar WebGL; recusa/desativa imediatamente."""
+    def _apply_webgl_state(self, enabled: bool) -> bool:
+        """Apply WebGLEnabled to profile+page settings and sync the menu label."""
         attr = getattr(QWebEngineSettings.WebAttribute, "WebGLEnabled", None)
         if attr is None:
-            print("[SECURITY] WebGLEnabled nao disponivel nesta versao do QtWebEngine.")
-            return
-
-        def _apply_webgl(enabled: bool):
-            self._webgl_enabled = enabled
-            for target_settings in (self.profile.settings(), self.page.settings()):
-                try:
-                    target_settings.setAttribute(attr, enabled)
-                except (AttributeError, TypeError):
-                    pass
-            # Read back the actual state from the page settings
-            actual = self.page.settings().testAttribute(attr)
+            self._webgl_enabled = False
+            return False
+        for target_settings in (self.profile.settings(), self.page.settings()):
+            try:
+                target_settings.setAttribute(attr, enabled)
+            except (AttributeError, TypeError):
+                pass
+        actual = self.page.settings().testAttribute(attr)
+        self._webgl_enabled = actual
+        if hasattr(self, "webgl_button"):
             self.webgl_button.setText(
                 "◰  WebGL: ATIVO (desativar)" if actual else "◰  WebGL: BLOQUEADO"
             )
             self.webgl_button.update()
-            return actual
+        return actual
+
+    def toggle_webgl(self):
+        """Exige confirmação explícita por domínio (somente em memória); auto-reset ao trocar de site."""
+        attr = getattr(QWebEngineSettings.WebAttribute, "WebGLEnabled", None)
+        if attr is None:
+            print("[SECURITY] WebGLEnabled nao disponivel nesta versao do QtWebEngine.")
+            self.show_toast("WebGL indisponível nesta versão do QtWebEngine.", level="info", force=True)
+            return
+
+        host = (self.view.url().host() or "").lower()
+        display_host = host or "este site"
 
         if self._webgl_enabled:
-            actual = _apply_webgl(False)
-            print(f"[SECURITY] WebGL desativado pelo usuario (testAttribute={actual}).")
+            if host:
+                self._webgl_allowed_hosts.discard(host)
+            actual = self._apply_webgl_state(False)
+            print(f"[SECURITY] WebGL desativado pelo usuario em {display_host} (testAttribute={actual}).")
+            self.show_toast(
+                f"WebGL desativado para {display_host}.",
+                event_key="webgl_disabled",
+                level="info",
+                force=True,
+                host=host or "local",
+            )
             try:
                 self.view.triggerPageAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
             except Exception:
                 self.view.reload()
             return
 
-        host = self.view.url().host() or "este site"
         box = QMessageBox(self)
         box.setWindowTitle("Permissão de WebGL")
         box.setText(
-            f"Ativar WebGL (renderização de GPU) para {host} nesta sessão?\n\n"
-            "Isso permite gráficos 3D/mapas, mas aumenta a exposição a fingerprinting pela placa de vídeo."
+            f"Ativar WebGL (renderização de GPU) somente para {display_host} nesta rodada?\n\n"
+            "Permanece ativo enquanto você estiver neste site (inclusive ao recarregar), "
+            "é redefinido automaticamente ao trocar de domínio e não é salvo ao fechar o programa."
         )
         box.setIcon(QMessageBox.Icon.Question)
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
@@ -1065,25 +1213,49 @@ class BrowserWindow(QWidget):
         choice = box.exec()
 
         if choice == QMessageBox.StandardButton.Yes:
-            actual = _apply_webgl(True)
-            print(f"[SECURITY] WebGL ativado explicitamente em {host} (testAttribute={actual}).")
+            if host:
+                self._webgl_allowed_hosts.add(host)
+            actual = self._apply_webgl_state(True)
+            print(f"[SECURITY] WebGL ativado explicitamente em {display_host} (testAttribute={actual}).")
+            self.show_toast(
+                f"WebGL ativo para {display_host} (em memória).",
+                event_key="webgl_enabled",
+                level="warn",
+                force=True,
+                host=host or "local",
+            )
             # Força recarregamento sem cache para o renderer reaplicar o atributo WebGL
             try:
                 self.view.triggerPageAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
             except Exception:
                 self.view.reload()
         else:
-            actual = _apply_webgl(False)
-            print(f"[SECURITY] WebGL recusado pelo usuario em {host} (testAttribute={actual}).")
+            if host:
+                self._webgl_allowed_hosts.discard(host)
+            actual = self._apply_webgl_state(False)
+            print(f"[SECURITY] WebGL recusado pelo usuario em {display_host} (testAttribute={actual}).")
+            self.show_toast(
+                f"WebGL mantido bloqueado em {display_host}.",
+                event_key="webgl_denied",
+                level="info",
+                force=True,
+                host=host or "local",
+            )
 
     def _certificate_error(self, error):
         """Reject any certificate error; never bypass, and show a visible warning."""
+        host = ""
+        try:
+            host = error.url().host() if hasattr(error, "url") else ""
+        except Exception:
+            host = ""
+        target_host = (host or self._current_host or "site").lower()
         try:
             self.security_indicator.setText("!  CERTIFICADO")
             self.security_indicator.setStyleSheet("color: #FF6B6B; background: transparent;")
             self.site_identity.setToolTip(
                 "Erro de certificado: a conexao NAO e confiavel. A navegacao foi rejeitada."
-                " · Ctrl + setas move este indicador"
+                " · Clique para ver último aviso · Ctrl + setas move este indicador"
             )
             self.site_identity.adjustSize()
         except Exception:
@@ -1092,7 +1264,13 @@ class BrowserWindow(QWidget):
             error.rejectCertificate()
         except Exception:
             pass
-        print("[SECURITY] Erro de certificado rejeitado.")
+        print(f"[SECURITY] Erro de certificado rejeitado em {target_host}.")
+        self.show_toast(
+            f"Certificado inválido rejeitado em {target_host}.",
+            event_key="cert_error",
+            level="danger",
+            host=target_host,
+        )
 
     # ── Page cosmetics ───────────────────────────────────────────────────
     def _install_scrollbar_hiding(self):
@@ -1117,22 +1295,40 @@ class BrowserWindow(QWidget):
 
     def url_changed(self, url):
         host = url.host()
+        norm_host = host.lower()
+        prev_host = self._current_host
+        host_changed = bool(norm_host) and (norm_host != prev_host)
+        if norm_host:
+            self._current_host = norm_host
         scheme = url.scheme().lower()
         self.site_host_label.setText(host or "Nova guia")
         # Atualizar indicador de segurança
         if scheme == "https":
             self.security_indicator.setText("●  HTTPS")
             self.security_indicator.setStyleSheet("color: #7FE0AA; background: transparent;")
-            self.site_identity.setToolTip("Conexao HTTPS. Isso protege o transporte, mas nao garante que o site seja legítimo. · Ctrl + setas move este indicador")
+            self.site_identity.setToolTip("Conexao HTTPS. Isso protege o transporte, mas nao garante que o site seja legítimo. · Clique para ver último aviso · Ctrl + setas move este indicador")
         elif scheme == "http":
             self.security_indicator.setText("!  HTTP")
             self.security_indicator.setStyleSheet("color: #FFB454; background: transparent;")
-            self.site_identity.setToolTip("Conexao sem HTTPS: dados podem ser observados ou alterados na rede. · Ctrl + setas move este indicador")
+            self.site_identity.setToolTip("Conexao sem HTTPS: dados podem ser observados ou alterados na rede. · Clique para ver último aviso · Ctrl + setas move este indicador")
         else:
             label = scheme.upper() if scheme else "LOCAL"
             self.security_indicator.setText(f"●  {label}")
             self.security_indicator.setStyleSheet("color: #C4D0DB; background: transparent;")
-            self.site_identity.setToolTip("Esquema de pagina: " + (scheme or "local") + " · Ctrl + setas move este indicador")
+            self.site_identity.setToolTip("Esquema de pagina: " + (scheme or "local") + " · Clique para ver último aviso · Ctrl + setas move este indicador")
+        # WebGL per-domain (in-memory): auto-reset when switching to a different domain.
+        if host_changed:
+            should_allow = norm_host in self._webgl_allowed_hosts
+            was_enabled = self._webgl_enabled
+            actual = self._apply_webgl_state(should_allow)
+            if was_enabled and not actual:
+                print(f"[SECURITY] WebGL redefinido para BLOQUEADO ao trocar para {norm_host}.")
+                self.show_toast(
+                    f"WebGL bloqueado automaticamente em {norm_host}.",
+                    event_key="webgl_auto_reset",
+                    level="info",
+                    host=norm_host,
+                )
         self.position_chrome(animate_identity=True)
         if not host or host in self.loaded_domains:
             return
