@@ -1295,6 +1295,16 @@ class BrowserWindow(QWidget):
         return url
 
     @staticmethod
+    def _clean_ytdlp_error(raw: str) -> str:
+        import re
+
+        text = re.sub(r"\x1b\[[0-9;]*m", "", raw or "").strip()
+        text = text.splitlines()[0] if text else ""
+        # Shorten huge Blogger/base64 IDs so the actual error reason fits in the toast.
+        text = re.sub(r"[A-Za-z0-9_-]{32,}", lambda m: m.group(0)[:10] + "…" + m.group(0)[-4:], text)
+        return text[:200] or "yt-dlp não retornou URL de stream."
+
+    @staticmethod
     def _resolve_stream_with_ytdlp(url: str, fallback_url: str = "") -> tuple[list[str], str]:
         """Extrai URL(s) diretas de vídeo/áudio via yt_dlp (API Python ou CLI)."""
         url = BrowserWindow._normalize_video_url(url, fallback_url)
@@ -1307,6 +1317,7 @@ class BrowserWindow(QWidget):
                 "no_warnings": True,
                 "noplaylist": True,
                 "skip_download": True,
+                "no_color": True,
                 "format": fmt,
                 "socket_timeout": 15,
             }
@@ -1329,11 +1340,11 @@ class BrowserWindow(QWidget):
         except ImportError:
             pass
         except Exception as exc:
-            return [], str(exc).splitlines()[0][:140]
+            return [], BrowserWindow._clean_ytdlp_error(str(exc))
 
         ytdlp_bin = shutil.which("yt-dlp")
-        cmd = [ytdlp_bin, "-g", "--no-playlist", "-f", fmt, url] if ytdlp_bin else [
-            sys.executable, "-m", "yt_dlp", "-g", "--no-playlist", "-f", fmt, url
+        cmd = [ytdlp_bin, "-g", "--no-playlist", "--no-color", "-f", fmt, url] if ytdlp_bin else [
+            sys.executable, "-m", "yt_dlp", "-g", "--no-playlist", "--no-color", "-f", fmt, url
         ]
         if not ytdlp_bin and importlib.util.find_spec("yt_dlp") is None:
             return [], "yt-dlp não encontrado (instale com pip install yt-dlp)."
@@ -1352,9 +1363,9 @@ class BrowserWindow(QWidget):
             if lines:
                 return lines[:2], ""
             err = (proc.stderr or "").strip().splitlines()
-            return [], (err[-1][:140] if err else "yt-dlp não retornou URL de stream.")
+            return [], BrowserWindow._clean_ytdlp_error(err[-1] if err else "")
         except Exception as exc:
-            return [], str(exc)[:140]
+            return [], BrowserWindow._clean_ytdlp_error(str(exc))
 
     def _launch_player_urls(self, player: str, urls: list[str]):
         name = Path(player).stem
