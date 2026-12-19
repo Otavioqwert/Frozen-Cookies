@@ -1224,8 +1224,31 @@ class BrowserWindow(QWidget):
         ))
 
     @staticmethod
-    def _resolve_stream_with_ytdlp(url: str) -> tuple[list[str], str]:
+    def _normalize_video_url(url: str, fallback_url: str = "") -> str:
+        """Converte embeds YouTube/Blogger em watch?v= quando há ID, ou usa a URL da página."""
+        from urllib.parse import parse_qs
+
+        parts = urlsplit(url)
+        host = parts.netloc.lower()
+        path = parts.path.strip("/")
+        if host.endswith(("youtube.googleapis.com", "youtube.com", "youtube-nocookie.com")):
+            if path.startswith("embed/"):
+                vid = path[len("embed/"):].split("/", 1)[0].strip()
+                if vid:
+                    return f"https://www.youtube.com/watch?v={vid}"
+                qs = parse_qs(parts.query)
+                for key in ("v", "video_id", "docid"):
+                    vals = qs.get(key)
+                    if vals and vals[0].strip():
+                        return f"https://www.youtube.com/watch?v={vals[0].strip()}"
+                if fallback_url.startswith(("http://", "https://")):
+                    return fallback_url
+        return url
+
+    @staticmethod
+    def _resolve_stream_with_ytdlp(url: str, fallback_url: str = "") -> tuple[list[str], str]:
         """Extrai URL(s) diretas de vídeo/áudio via yt_dlp (API Python ou CLI)."""
+        url = BrowserWindow._normalize_video_url(url, fallback_url)
         fmt = "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
         try:
             import yt_dlp  # type: ignore
@@ -1325,10 +1348,11 @@ class BrowserWindow(QWidget):
         if self._is_direct_media_url(target):
             self._launch_player_urls(player, [target])
             return
+        page_url = (self.view.url().toString() or "").strip()
         self.show_toast("Extraindo stream com yt-dlp…", level="info", force=True, duration_ms=10000)
 
         def _worker():
-            urls, err = self._resolve_stream_with_ytdlp(target)
+            urls, err = self._resolve_stream_with_ytdlp(target, page_url)
             self._external_player_resolved.emit(player, urls, err)
 
         threading.Thread(target=_worker, daemon=True).start()
