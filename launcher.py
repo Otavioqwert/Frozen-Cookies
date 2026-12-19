@@ -248,8 +248,37 @@ def clear_codecs_config() -> bool:
     return False
 
 
-def detect_media_tools() -> dict[str, str | None]:
-    return {name: shutil.which(name) for name in ("ffmpeg", "mpv", "vlc")}
+def detect_media_tools(extra_player: str = "") -> dict[str, str | None]:
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    home = os.environ.get("USERPROFILE", "")
+    fallback_paths = {
+        "ffmpeg": [
+            Path(home) / "scoop" / "shims" / "ffmpeg.exe",
+        ],
+        "mpv": [
+            Path(pf) / "mpv" / "mpv.exe",
+            Path(home) / "scoop" / "shims" / "mpv.exe",
+        ],
+        "vlc": [
+            Path(pf) / "VideoLAN" / "VLC" / "vlc.exe",
+            Path(pf86) / "VideoLAN" / "VLC" / "vlc.exe",
+            Path(home) / "scoop" / "shims" / "vlc.exe",
+        ],
+    }
+    extra = Path(extra_player.strip()) if extra_player.strip() else None
+    result: dict[str, str | None] = {}
+    for name in ("ffmpeg", "mpv", "vlc"):
+        found = shutil.which(name)
+        if not found:
+            for cand in fallback_paths.get(name, []):
+                if cand.is_file():
+                    found = str(cand)
+                    break
+        if not found and extra and extra.is_file() and extra.stem.lower() == name:
+            found = str(extra)
+        result[name] = found
+    return result
 
 
 def build_launch_env(cfg: dict) -> dict | None:
@@ -509,7 +538,7 @@ class FrozenLauncher(tk.Tk):
         det_top = tk.Frame(det_card, bg=COLORS["card"])
         det_top.pack(fill="x", padx=16, pady=(10, 4))
         tk.Label(
-            det_top, text="Ferramentas detectadas no PATH", bg=COLORS["card"], fg=COLORS["text"],
+            det_top, text="Ferramentas detectadas", bg=COLORS["card"], fg=COLORS["text"],
             font=("Segoe UI", 9, "bold"), anchor="w",
         ).pack(side="left")
         HoverButton(
@@ -519,7 +548,7 @@ class FrozenLauncher(tk.Tk):
         ).pack(side="right")
         self.codecs_detected_label = tk.Label(
             det_card, text="Verificando...", bg=COLORS["card"], fg=COLORS["muted"],
-            font=("Consolas", 8), anchor="w", justify="left",
+            font=("Consolas", 8), anchor="w", justify="left", wraplength=500,
         )
         self.codecs_detected_label.pack(fill="x", padx=16, pady=(0, 10))
 
@@ -599,9 +628,15 @@ class FrozenLauncher(tk.Tk):
         self._refresh_codecs_detected()
 
     def _refresh_codecs_detected(self):
-        tools = detect_media_tools()
+        tools = detect_media_tools(self.external_player_var.get())
         parts = [f"{name}: {'OK (' + path + ')' if path else 'não encontrado'}" for name, path in tools.items()]
         self.codecs_detected_label.configure(text="\n".join(parts))
+        if hasattr(self, "codecs_status"):
+            found_count = sum(1 for v in tools.values() if v)
+            self.codecs_status.configure(
+                text=f"Detecção atualizada ({found_count}/{len(tools)} encontrada(s)).",
+                fg=COLORS["ok"] if found_count else COLORS["muted"],
+            )
 
     def _pick_codecs_dir(self):
         chosen = filedialog.askdirectory(title="Selecionar pasta de codecs / FFmpeg")
