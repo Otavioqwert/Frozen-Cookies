@@ -72,6 +72,8 @@ def main() -> int:
         "--hidden-import",
         "native_browser",
         "--hidden-import",
+        "security_manager",
+        "--hidden-import",
         "migrate_to_user_data",
         "--hidden-import",
         "cryptography.fernet",

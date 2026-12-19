@@ -23,18 +23,23 @@ from PySide6.QtCore import (
     QRect, QRectF, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QKeySequence, QLinearGradient, QPainter, QShortcut,
-    QPainterPath, QPalette, QPen
+    QColor, QDesktopServices, QFont, QIcon, QKeySequence, QLinearGradient,
+    QPainter, QShortcut, QPainterPath, QPalette, QPen,
 )
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import (
-    QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
+    QWebEngineDownloadRequest, QWebEnginePage, QWebEngineProfile,
+    QWebEngineScript, QWebEngineSettings,
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QVBoxLayout, QWidget
+    QAbstractItemView, QApplication, QDialog, QFileDialog,
+    QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
+
+from security_manager import SecurityManager, format_bytes
 
 
 BASE = Path(__file__).resolve().parent
@@ -260,6 +265,100 @@ class ResizeGrip(QWidget):
         p.drawLine(24, 9, 24, 25)
         p.drawLine(13, 14, 19, 14)
         p.drawLine(19, 14, 19, 20)
+
+
+class DownloadDot(QWidget):
+    """Tiny blue circle under the grip, visible only while downloads are active."""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(14, 14)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Download em andamento · Clique para abrir o gerenciador local")
+        self.hide()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor("#3B82F6"))
+        p.setPen(QPen(QColor("#93C5FD"), 1.2))
+        p.drawEllipse(QRectF(2.0, 2.0, 10.0, 10.0))
+
+
+class DownloadsManagerDialog(QDialog):
+    """Pure native Qt downloads manager (no CSS, no HTML, no browser page)."""
+
+    def __init__(self, security_manager, parent=None):
+        super().__init__(parent)
+        self.security = security_manager
+        self.setWindowTitle("Frozen Cookies — Downloads (Local)")
+        self.resize(740, 320)
+
+        layout = QVBoxLayout(self)
+        self.info_label = QLabel("")
+        layout.addWidget(self.info_label)
+
+        self.table = QTableWidget(0, 5, self)
+        self.table.setHorizontalHeaderLabels(["Arquivo", "Status", "Tamanho / Prog.", "MotW", "SHA-256"])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in (1, 2, 3, 4):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.table)
+
+        btn_row = QHBoxLayout()
+        open_btn = QPushButton("Abrir pasta de downloads", self)
+        open_btn.clicked.connect(self._open_folder)
+        clear_btn = QPushButton("Limpar concluídos", self)
+        clear_btn.clicked.connect(self._clear_finished)
+        close_btn = QPushButton("Fechar", self)
+        close_btn.clicked.connect(self.close)
+        btn_row.addWidget(open_btn)
+        btn_row.addWidget(clear_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def _open_folder(self):
+        try:
+            self.security.download_dir.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.security.download_dir)))
+        except Exception:
+            pass
+
+    def _clear_finished(self):
+        self.security.clear_finished_downloads()
+        self.refresh()
+
+    def refresh(self):
+        items = list(reversed(self.security.downloads))
+        self.info_label.setText(
+            f"Pasta inicial: {self.security.download_dir}   |   "
+            f"Aviso de tamanho: >= {self.security.warn_size_mb} MB   |   "
+            f"Registros desta rodada: {len(items)} (não salvo em disco)"
+        )
+        self.table.setRowCount(len(items))
+        for row, entry in enumerate(items):
+            values = (
+                entry.get("name", ""),
+                entry.get("status", ""),
+                entry.get("progress", ""),
+                entry.get("motw", ""),
+                entry.get("sha256", ""),
+            )
+            for col, text in enumerate(values):
+                self.table.setItem(row, col, QTableWidgetItem(str(text)))
 
 
 class ResizeEdge(QWidget):
@@ -512,6 +611,20 @@ class BrowserWindow(QWidget):
         self.add_button(pl_layout, "◉  DuckDuckGo", lambda: self.view.setUrl(QUrl("https://duckduckgo.com")))
         self.add_button(pl_layout, "◈  GitHub", lambda: self.view.setUrl(QUrl("https://github.com")))
 
+        # ── Downloads (manual validation + MotW sanitization) ─────────────
+        self.security = SecurityManager()
+        self._downloads_dialog = None
+        self.add_label(pl_layout, "DOWNLOADS")
+        self.downloads_button = self.add_button(pl_layout, "⤓  Downloads", self.open_downloads_manager)
+        self.dl_dot_button = self.add_button(pl_layout, "●  Bolinha download: ATIVA", self.toggle_download_dot)
+        dl_label = self.security.download_dir.name or str(self.security.download_dir)
+        if len(dl_label) > 20:
+            dl_label = dl_label[:19] + "…"
+        self.dl_dir_button = self.add_button(pl_layout, f"◫  Pasta: {dl_label}", self.choose_download_dir)
+        self.dl_limit_button = self.add_button(
+            pl_layout, f"◷  Aviso tam.: {self.security.warn_size_mb} MB", self.configure_download_limit
+        )
+
         pl_layout.addSpacing(12)
 
         # ── System controls ───────────────────────────────────────────────
@@ -543,6 +656,8 @@ class BrowserWindow(QWidget):
         QApplication.instance().installEventFilter(self)
 
         self.grip = ResizeGrip(self)
+        self.download_dot = DownloadDot(self)
+        self.download_dot.clicked.connect(self.open_downloads_manager)
         T, B, L, R = (Qt.Edge.TopEdge, Qt.Edge.BottomEdge,
                       Qt.Edge.LeftEdge, Qt.Edge.RightEdge)
         self.resize_edges = [
@@ -611,6 +726,11 @@ class BrowserWindow(QWidget):
             self.grip.move(grip_x, 10)
             self.grip.set_points_left(self.dock.endswith("right"))
             self.grip.raise_()
+            if hasattr(self, "download_dot"):
+                dot_x = grip_x + (self.grip.width() - self.download_dot.width()) // 2
+                dot_y = self.grip.y() + self.grip.height() + 6
+                self.download_dot.move(dot_x, dot_y)
+                self._update_download_dot()
             w, h, m = self.width(), self.height(), 7
             geometries = [
                 (m, 0, max(0, w - 2*m), m), (m, h-m, max(0, w - 2*m), m),
@@ -1129,26 +1249,219 @@ class BrowserWindow(QWidget):
             host=host,
         )
 
+    def _update_download_dot(self):
+        active = self.security.active_download_count()
+        if hasattr(self, "downloads_button"):
+            self.downloads_button.setText(f"⤓  Downloads ({active} ativos)" if active else "⤓  Downloads")
+            self.downloads_button.update()
+        if hasattr(self, "download_dot"):
+            should_show = (active > 0) and self.security.show_download_dot
+            if should_show:
+                self.download_dot.show()
+                self.download_dot.raise_()
+            else:
+                self.download_dot.hide()
+        if getattr(self, "_downloads_dialog", None) is not None and self._downloads_dialog.isVisible():
+            self._downloads_dialog.refresh()
+
+    def toggle_download_dot(self):
+        self.security.show_download_dot = not self.security.show_download_dot
+        if hasattr(self, "dl_dot_button"):
+            self.dl_dot_button.setText(
+                "●  Bolinha download: ATIVA" if self.security.show_download_dot else "○  Bolinha download: OCULTA"
+            )
+            self.dl_dot_button.update()
+        self._update_download_dot()
+
+    def choose_download_dir(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Pasta inicial de downloads",
+            str(self.security.download_dir),
+        )
+        if chosen:
+            folder = self.security.set_download_dir(chosen)
+            label = folder.name or str(folder)
+            if len(label) > 20:
+                label = label[:19] + "…"
+            self.dl_dir_button.setText(f"◫  Pasta: {label}")
+            self.dl_dir_button.update()
+            self.show_toast(f"Pasta de download definida: {folder.name or folder}.", level="info", force=True)
+
+    def configure_download_limit(self):
+        value, ok = QInputDialog.getInt(
+            self,
+            "Limite de aviso de download",
+            "Avisar quando o arquivo for igual ou maior que (MB):",
+            self.security.warn_size_mb,
+            1,
+            102400,
+            10,
+        )
+        if ok:
+            mb = self.security.set_warn_size_mb(value)
+            self.dl_limit_button.setText(f"◷  Aviso tam.: {mb} MB")
+            self.dl_limit_button.update()
+            self.show_toast(f"Aviso de download grande ajustado para {mb} MB.", level="info", force=True)
+
+    def open_downloads_manager(self):
+        dlg = getattr(self, "_downloads_dialog", None)
+        if dlg is None:
+            dlg = DownloadsManagerDialog(self.security, self)
+            self._downloads_dialog = dlg
+        dlg.refresh()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def on_download_requested(self, download):
-        """Cancel downloads by default until an explicit native confirmation exists."""
+        """Confirm downloads manually, validate name/ext/size, and sanitize MotW on finish."""
         try:
-            name = download.suggestedFileName() if hasattr(download, "suggestedFileName") else ""
+            raw_name = download.downloadFileName() if hasattr(download, "downloadFileName") else ""
+            if not raw_name and hasattr(download, "suggestedFileName"):
+                raw_name = download.suggestedFileName()
             host = download.url().host() if hasattr(download, "url") else ""
+            total = download.totalBytes() if hasattr(download, "totalBytes") else -1
         except Exception:
-            name, host = "", ""
+            raw_name, host, total = "", "", -1
+
+        check = self.security.validate_download(raw_name, host, total)
+        target_host = (host or self._current_host or "origem").lower()
+
+        lines = [
+            f"Arquivo: {check.safe_name}",
+            f"Origem: {check.host}",
+            f"Tamanho: {check.size_label}",
+        ]
+        if check.risk_reasons:
+            lines.append("")
+            lines.append("Alertas:")
+            for reason in check.risk_reasons:
+                lines.append(f"• {reason}")
+        lines.append("")
+        lines.append("Deseja baixar este arquivo? (Zone.Identifier será sanitizado para ZoneId=3 sem URL)")
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirmar download")
+        box.setText("\n".join(lines))
+        box.setIcon(QMessageBox.Icon.Warning if (check.is_high_risk or check.is_large) else QMessageBox.Icon.Question)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            try:
+                download.cancel()
+            except Exception:
+                pass
+            self.security.register_download({
+                "name": check.safe_name,
+                "host": check.host,
+                "status": "Cancelado",
+                "progress": check.size_label,
+                "motw": "—",
+                "sha256": "—",
+                "path": "",
+            })
+            self._update_download_dot()
+            print(f"[SECURITY] Download cancelado pelo usuario: {check.safe_name} de {check.host}")
+            self.show_toast(
+                f"Download cancelado: {check.safe_name}.",
+                event_key=f"dl_cancel:{check.safe_name}",
+                level="info",
+                force=True,
+                host=target_host,
+            )
+            return
+
+        initial_path = str(self.security.download_dir / check.safe_name)
+        chosen_path, _ = QFileDialog.getSaveFileName(self, "Salvar download", initial_path)
+        if not chosen_path:
+            try:
+                download.cancel()
+            except Exception:
+                pass
+            self.show_toast(f"Download cancelado: {check.safe_name}.", level="info", force=True, host=target_host)
+            return
+
+        dest = Path(chosen_path)
         try:
-            download.cancel()
+            download.setDownloadDirectory(str(dest.parent))
+            download.setDownloadFileName(dest.name)
         except Exception:
             pass
-        label = name or "arquivo"
-        target_host = (host or self._current_host or "origem").lower()
-        print(f"[SECURITY] Download bloqueado: {name or '(sem nome)'} de {host or '(origem desconhecida)'}")
-        self.show_toast(
-            f"Download bloqueado: {label}.",
-            event_key=f"dl:{label}",
-            level="warn",
-            host=target_host,
-        )
+
+        entry = self.security.register_download({
+            "name": dest.name,
+            "host": check.host,
+            "status": "Baixando",
+            "progress": f"0 B / {check.size_label}",
+            "motw": "pendente",
+            "sha256": "—",
+            "path": str(dest),
+        })
+
+        def _update_progress():
+            try:
+                rec = download.receivedBytes()
+                tot = download.totalBytes()
+                entry["progress"] = f"{format_bytes(rec)} / {format_bytes(tot)}"
+            except Exception:
+                pass
+            self._update_download_dot()
+
+        def _on_finished():
+            state = None
+            try:
+                state = download.state()
+            except Exception:
+                pass
+            completed_state = getattr(QWebEngineDownloadRequest.DownloadState, "DownloadCompleted", None)
+            cancelled_state = getattr(QWebEngineDownloadRequest.DownloadState, "DownloadCancelled", None)
+            if state == completed_state:
+                final_path = dest
+                try:
+                    d_dir = download.downloadDirectory()
+                    d_name = download.downloadFileName()
+                    if d_dir and d_name:
+                        final_path = Path(d_dir) / d_name
+                except Exception:
+                    pass
+                entry["path"] = str(final_path)
+                result = self.security.finalize_download(final_path)
+                entry["status"] = "Concluído"
+                entry["motw"] = result.motw_detail
+                entry["sha256"] = result.sha256[:12] + "…" if result.sha256 else "—"
+                level = "ok" if result.motw_status in ("sanitized", "skipped") else "warn"
+                print(
+                    f"[SECURITY] Download concluido: {final_path.name} "
+                    f"motw={result.motw_status} sha256={result.sha256[:16]}"
+                )
+                self.show_toast(
+                    f"Concluído: {final_path.name} · {result.motw_detail}",
+                    level=level,
+                    force=True,
+                    host=target_host,
+                )
+            elif state == cancelled_state:
+                entry["status"] = "Cancelado"
+                entry["motw"] = "—"
+            else:
+                entry["status"] = "Erro"
+                entry["motw"] = "—"
+            self._update_download_dot()
+
+        try:
+            download.receivedBytesChanged.connect(_update_progress)
+            download.totalBytesChanged.connect(_update_progress)
+            download.isFinishedChanged.connect(_on_finished)
+        except Exception:
+            pass
+        try:
+            download.accept()
+        except Exception as exc:
+            entry["status"] = "Erro"
+            print(f"[SECURITY] Falha ao aceitar download: {exc}")
+        self._update_download_dot()
 
     def _apply_webgl_state(self, enabled: bool) -> bool:
         """Apply WebGLEnabled to profile+page settings and sync the menu label."""
