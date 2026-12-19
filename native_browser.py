@@ -1021,35 +1021,51 @@ class BrowserWindow(QWidget):
         if attr is None:
             print("[SECURITY] WebGLEnabled nao disponivel nesta versao do QtWebEngine.")
             return
+
+        def _apply_webgl(enabled: bool):
+            self._webgl_enabled = enabled
+            for target_settings in (self.profile.settings(), self.page.settings()):
+                try:
+                    target_settings.setAttribute(attr, enabled)
+                except (AttributeError, TypeError):
+                    pass
+            # Read back the actual state from the page settings
+            actual = self.page.settings().testAttribute(attr)
+            self.webgl_button.setText(
+                "◰  WebGL: ATIVO (desativar)" if actual else "◰  WebGL: BLOQUEADO"
+            )
+            self.webgl_button.update()
+            return actual
+
         if self._webgl_enabled:
-            self._webgl_enabled = False
-            self.page.settings().setAttribute(attr, False)
-            self.webgl_button.setText("◰  WebGL: BLOQUEADO")
-            print("[SECURITY] WebGL desativado pelo usuario.")
+            actual = _apply_webgl(False)
+            print(f"[SECURITY] WebGL desativado pelo usuario (testAttribute={actual}).")
             return
 
         host = self.view.url().host() or "este site"
-        choice = QMessageBox.question(
-            self,
-            "Permissão de WebGL",
-            (
-                f"Ativar WebGL (renderização de GPU) para {host} nesta sessão?\n\n"
-                "Isso permite gráficos 3D/mapas, mas aumenta a exposição a fingerprinting pela placa de vídeo."
-            ),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+        box = QMessageBox(self)
+        box.setWindowTitle("Permissão de WebGL")
+        box.setText(
+            f"Ativar WebGL (renderização de GPU) para {host} nesta sessão?\n\n"
+            "Isso permite gráficos 3D/mapas, mas aumenta a exposição a fingerprinting pela placa de vídeo."
         )
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        choice = box.exec()
+
         if choice == QMessageBox.StandardButton.Yes:
-            self._webgl_enabled = True
-            self.page.settings().setAttribute(attr, True)
-            self.webgl_button.setText("◰  WebGL: ATIVO (desativar)")
-            print(f"[SECURITY] WebGL ativado explicitamente pelo usuario em {host}.")
-            self.view.reload()
+            actual = _apply_webgl(True)
+            print(f"[SECURITY] WebGL ativado explicitamente em {host} (testAttribute={actual}).")
+            # Força recarregamento sem cache para o renderer reaplicar o atributo WebGL
+            try:
+                self.view.triggerPageAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
+            except Exception:
+                self.view.reload()
         else:
-            self._webgl_enabled = False
-            self.page.settings().setAttribute(attr, False)
-            self.webgl_button.setText("◰  WebGL: BLOQUEADO")
-            print(f"[SECURITY] WebGL recusado pelo usuario em {host}.")
+            actual = _apply_webgl(False)
+            print(f"[SECURITY] WebGL recusado pelo usuario em {host} (testAttribute={actual}).")
 
     def _certificate_error(self, error):
         """Reject any certificate error; never bypass, and show a visible warning."""
