@@ -1281,8 +1281,8 @@ class BrowserWindow(QWidget):
         host = parts.netloc.lower()
         path = parts.path.strip("/")
         if host.endswith(("youtube.googleapis.com", "youtube.com", "youtube-nocookie.com")):
-            if path.startswith("embed/"):
-                vid = path[len("embed/"):].split("/", 1)[0].strip()
+            if path == "embed" or path.startswith("embed/"):
+                vid = path[len("embed/"):].split("/", 1)[0].strip() if path.startswith("embed/") else ""
                 if vid:
                     return f"https://www.youtube.com/watch?v={vid}"
                 qs = parse_qs(parts.query)
