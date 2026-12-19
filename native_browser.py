@@ -14,6 +14,10 @@ Dependencies: PySide6 + QtWebEngine (installed via pip).
 from __future__ import annotations
 
 import importlib
+import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -514,8 +518,103 @@ class ResizeEdge(QWidget):
 
 # ── Main browser window ──────────────────────────────────────────────────
 
+UNSUPPORTED_VIDEO_JS = r"""
+(() => {
+  if (window.__fcUnsupportedVideoHook) return;
+  window.__fcUnsupportedVideoHook = true;
+  const PREFIX = "__FC_VIDEO_UNSUPPORTED__:";
+  const ERROR_RE = /não é suportado|nao e suportado|not supported|formato de v[ií]deo|no video with supported format/i;
+
+  function candidateUrl(videoEl) {
+    let url = "";
+    if (videoEl) {
+      url = videoEl.currentSrc || videoEl.getAttribute("src") || "";
+      if (!url) {
+        const srcEl = videoEl.querySelector("source[src]");
+        if (srcEl) url = srcEl.getAttribute("src") || "";
+      }
+    }
+    if (!url || /^blob:/i.test(url) || /^data:/i.test(url)) {
+      url = window.location.href;
+    }
+    return url;
+  }
+
+  function isVideoUnsupported(el) {
+    if (!el || !el.closest) return null;
+    const directVideo = el.closest("video");
+    if (directVideo && (directVideo.error !== null || directVideo.networkState === 3)) {
+      return candidateUrl(directVideo);
+    }
+    const errBox = el.closest(".ytp-error, .vjs-error, [role='alert'], div, section");
+    if (errBox) {
+      const txt = (errBox.innerText || "").slice(0, 320);
+      if (ERROR_RE.test(txt)) {
+        const nearVideo = errBox.querySelector("video") || document.querySelector("video");
+        return candidateUrl(nearVideo);
+      }
+    }
+    const player = el.closest(".html5-video-player, .video-js, [data-testid*='video']");
+    if (player) {
+      const v = player.querySelector("video");
+      if (v && (v.error !== null || v.networkState === 3)) {
+        return candidateUrl(v);
+      }
+    }
+    return null;
+  }
+
+  document.addEventListener("click", (ev) => {
+    try {
+      const url = isVideoUnsupported(ev.target);
+      if (url && /^https?:\/\//i.test(url)) {
+        console.debug(PREFIX + url);
+      }
+    } catch (_e) {}
+  }, true);
+})();
+"""
+
+
+def find_external_player() -> str | None:
+    """Resolve player externo (launcher_codecs.json -> PATH -> caminhos padrão Windows)."""
+    candidates_cfg = [
+        BASE / "launcher_codecs.json",
+        Path.cwd() / "launcher_codecs.json",
+        Path(sys.executable).resolve().parent / "launcher_codecs.json",
+    ]
+    for cfg_path in candidates_cfg:
+        if cfg_path.is_file():
+            try:
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                player = str(raw.get("external_player", "") or "").strip()
+                if player and Path(player).is_file():
+                    return str(Path(player))
+            except Exception:
+                pass
+    for name in ("vlc", "mpv"):
+        found = shutil.which(name)
+        if found:
+            return found
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    home = os.environ.get("USERPROFILE", "")
+    for cand in (
+        Path(pf) / "VideoLAN" / "VLC" / "vlc.exe",
+        Path(pf86) / "VideoLAN" / "VLC" / "vlc.exe",
+        Path(home) / "scoop" / "shims" / "vlc.exe",
+        Path(pf) / "mpv" / "mpv.exe",
+        Path(home) / "scoop" / "shims" / "mpv.exe",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 class SecureWebPage(QWebEnginePage):
     """Subclasse que bloqueia esquemas nao-HTTP e avisa o usuario."""
+    unsupported_video_clicked = Signal(str)
+
     def acceptNavigationRequest(self, url, navigation_type, is_main_frame):
         scheme = url.scheme().lower()
         if scheme not in ("http", "https"):
@@ -528,6 +627,15 @@ class SecureWebPage(QWebEnginePage):
     def createWindow(self, window_type):
         print("[SECURITY] Janela popup bloqueada automaticamente.")
         return None
+
+    def javaScriptConsoleMessage(self, level, message, line_number, source_id):
+        prefix = "__FC_VIDEO_UNSUPPORTED__:"
+        if isinstance(message, str) and message.startswith(prefix):
+            target = message[len(prefix):].strip()
+            if target.startswith(("http://", "https://")):
+                self.unsupported_video_clicked.emit(target)
+                return
+        super().javaScriptConsoleMessage(level, message, line_number, source_id)
 
 class BrowserWindow(QWidget):
     def __init__(self, url="https://duckduckgo.com", manager=None):
@@ -557,6 +665,7 @@ class BrowserWindow(QWidget):
         self.page = SecureWebPage(self.profile, self.view)
         self.view.setPage(self.page)
         self._install_scrollbar_hiding()
+        self.page.unsupported_video_clicked.connect(self._prompt_external_player)
 
         # ── Security defaults (fail closed) ───────────────────────────────
         web_settings = self.page.settings()
@@ -637,7 +746,20 @@ class BrowserWindow(QWidget):
         self.toast_label.setStyleSheet("color: #F5F8FC; background: transparent;")
         self.toast_label.setCursor(Qt.CursorShape.PointingHandCursor)
         toast_layout.addWidget(self.toast_label)
-        self.security_toast.setMaximumWidth(420)
+        self.toast_action_btn = QPushButton("")
+        self.toast_action_btn.setFont(font(8, bold=True))
+        self.toast_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toast_action_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.toast_action_btn.setStyleSheet(
+            "QPushButton { background: #38BDF8; color: #09111A; border: none; "
+            "border-radius: 5px; padding: 3px 9px; }"
+            "QPushButton:hover { background: #7DD3FC; }"
+        )
+        self.toast_action_btn.clicked.connect(self._on_toast_action)
+        self.toast_action_btn.hide()
+        toast_layout.addWidget(self.toast_action_btn)
+        self._toast_action_callback = None
+        self.security_toast.setMaximumWidth(460)
         self.security_toast.hide()
 
         self._toast_timer = QTimer(self)
@@ -801,6 +923,9 @@ class BrowserWindow(QWidget):
         # ── System controls ───────────────────────────────────────────────
         self._webgl_enabled = False
         self.webgl_button = self.add_button(pl_layout, "◰  WebGL: BLOQUEADO", self.toggle_webgl)
+        self.external_player_button = self.add_button(
+            pl_layout, "▸  Abrir no player externo", lambda: self._open_in_external_player()
+        )
         self.add_button(pl_layout, "⤢  Maximizar / restaurar", self.toggle_maximized)
         self.add_button(pl_layout, "Fechar programa", self.close, danger=True)
 
@@ -1016,7 +1141,17 @@ class BrowserWindow(QWidget):
         ty = min(max(ty, 8), max(8, self.height() - th - 8))
         self.security_toast.setGeometry(tx, ty, tw, th)
 
-    def show_toast(self, message, event_key=None, level="info", force=False, host=None):
+    def show_toast(
+        self,
+        message,
+        event_key=None,
+        level="info",
+        force=False,
+        host=None,
+        action_text=None,
+        action_callback=None,
+        duration_ms=4500,
+    ):
         """Show a short-lived visual notice anchored to the HTTP(S) pill with per-host anti-spam."""
         if not hasattr(self, "security_toast"):
             return
@@ -1036,6 +1171,14 @@ class BrowserWindow(QWidget):
         color = colors.get(level, "#F5F8FC")
         self.toast_label.setStyleSheet(f"color: {color}; background: transparent;")
         self.toast_label.setText(message)
+        if hasattr(self, "toast_action_btn"):
+            if action_text and callable(action_callback):
+                self._toast_action_callback = action_callback
+                self.toast_action_btn.setText(action_text)
+                self.toast_action_btn.show()
+            else:
+                self._toast_action_callback = None
+                self.toast_action_btn.hide()
         self._position_toast()
         self.security_toast.show()
         self.security_toast.raise_()
@@ -1043,7 +1186,50 @@ class BrowserWindow(QWidget):
             self.panel.raise_()
         if hasattr(self, "toggle_surface"):
             self.toggle_surface.raise_()
-        self._toast_timer.start(4500)
+        self._toast_timer.start(duration_ms)
+
+    def _on_toast_action(self):
+        cb = getattr(self, "_toast_action_callback", None)
+        self._toast_action_callback = None
+        if hasattr(self, "_toast_timer"):
+            self._toast_timer.stop()
+        if hasattr(self, "security_toast"):
+            self.security_toast.hide()
+        if callable(cb):
+            cb()
+
+    def _prompt_external_player(self, url: str):
+        target = (url or "").strip()
+        if not target.startswith(("http://", "https://")):
+            return
+        self.show_toast(
+            "Quer executar vídeo em player externo?",
+            level="warn",
+            force=True,
+            action_text="Abrir",
+            action_callback=lambda u=target: self._open_in_external_player(u),
+            duration_ms=8000,
+        )
+
+    def _open_in_external_player(self, url: str | None = None):
+        target = (url or self.view.url().toString() or "").strip()
+        if not target.startswith(("http://", "https://")):
+            self.show_toast("URL inválida para abrir no player externo.", level="warn", force=True)
+            return
+        player = find_external_player()
+        if not player:
+            self.show_toast(
+                "Nenhum player externo (VLC/MPV) configurado no launcher.",
+                level="warn",
+                force=True,
+            )
+            return
+        try:
+            subprocess.Popen([player, target], cwd=str(BASE))
+            name = Path(player).stem
+            self.show_toast(f"Abrindo no {name}…", level="ok", force=True)
+        except Exception as exc:
+            self.show_toast(f"Falha ao abrir player: {exc}", level="danger", force=True)
 
     def _replay_host_toast(self):
         """Re-show the last security notice for the current site when clicking the HTTP(S) pill."""
@@ -1796,6 +1982,14 @@ class BrowserWindow(QWidget):
         script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
         script.setRunsOnSubFrames(True)
         self.page.scripts().insert(script)
+
+        video_script = QWebEngineScript()
+        video_script.setName("frozen-cookies-unsupported-video")
+        video_script.setSourceCode(UNSUPPORTED_VIDEO_JS)
+        video_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        video_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        video_script.setRunsOnSubFrames(True)
+        self.page.scripts().insert(video_script)
 
     # ── Cookie persistence ───────────────────────────────────────────────
     def get_manager(self):
