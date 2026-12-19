@@ -14,13 +14,14 @@ import ast
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import scrolledtext
+from tkinter import filedialog, scrolledtext
 
 ROOT = Path(__file__).resolve().parent
 APP_TITLE = "Frozen Cookies"
@@ -32,12 +33,14 @@ REQUIRED_MODULES = (
     "app_paths.py",
     "key_manager.py",
     "cookie_manager.py",
+    "security_manager.py",
     "native_browser.py",
     "migrate_to_user_data.py",
     "build_windows.py",
 )
 REQUIRED_DEPS = ("cryptography", "PySide6", "PyInstaller")
 EXE_PATH = ROOT / "dist" / "FrozenCookies" / "FrozenCookies.exe"
+CODECS_CONFIG_PATH = ROOT / "launcher_codecs.json"
 
 # Paleta dark matte / frosted accent (baixo contraste agressivo, hierarquia limpa)
 COLORS = {
@@ -191,14 +194,80 @@ def run_integrity_checks() -> dict:
         except sqlite3.Error:
             pass
 
+    codecs_cfg = load_codecs_config()
     return {
         "python": sys.executable,
         "latest_tag": latest_tag,
         "deps": dep_status,
         "legacy_files": legacy,
         "exe_exists": EXE_PATH.is_file(),
+        "codecs_config_enabled": codecs_cfg["enabled"],
+        "media_tools": detect_media_tools(),
         "items": items,
     }
+
+
+def default_codecs_config() -> dict:
+    return {
+        "enabled": False,
+        "codecs_dir": "",
+        "external_player": "",
+        "chromium_flags": "",
+    }
+
+
+def load_codecs_config() -> dict:
+    cfg = default_codecs_config()
+    if CODECS_CONFIG_PATH.is_file():
+        try:
+            raw = json.loads(CODECS_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg["enabled"] = bool(raw.get("enabled", False))
+                cfg["codecs_dir"] = str(raw.get("codecs_dir", "") or "").strip()
+                cfg["external_player"] = str(raw.get("external_player", "") or "").strip()
+                cfg["chromium_flags"] = str(raw.get("chromium_flags", "") or "").strip()
+        except Exception:
+            pass
+    return cfg
+
+
+def save_codecs_config(cfg: dict) -> None:
+    payload = {
+        "enabled": bool(cfg.get("enabled", False)),
+        "codecs_dir": str(cfg.get("codecs_dir", "") or "").strip(),
+        "external_player": str(cfg.get("external_player", "") or "").strip(),
+        "chromium_flags": str(cfg.get("chromium_flags", "") or "").strip(),
+    }
+    CODECS_CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def clear_codecs_config() -> bool:
+    if CODECS_CONFIG_PATH.is_file():
+        CODECS_CONFIG_PATH.unlink()
+        return True
+    return False
+
+
+def detect_media_tools() -> dict[str, str | None]:
+    return {name: shutil.which(name) for name in ("ffmpeg", "mpv", "vlc")}
+
+
+def build_launch_env(cfg: dict) -> dict | None:
+    """Retorna env customizado apenas quando a config opcional de codecs está ativa."""
+    if not cfg.get("enabled"):
+        return None
+    codecs_dir = str(cfg.get("codecs_dir", "") or "").strip()
+    chromium_flags = str(cfg.get("chromium_flags", "") or "").strip()
+    if not codecs_dir and not chromium_flags:
+        return None
+    env = os.environ.copy()
+    if codecs_dir and Path(codecs_dir).is_dir():
+        current_path = env.get("PATH", "")
+        env["PATH"] = f"{codecs_dir}{os.pathsep}{current_path}" if current_path else codecs_dir
+    if chromium_flags:
+        current_flags = env.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+        env["QTWEBENGINE_CHROMIUM_FLAGS"] = f"{current_flags} {chromium_flags}".strip()
+    return env
 
 
 def cleanup_legacy_artifacts() -> list[str]:
@@ -261,6 +330,11 @@ class FrozenLauncher(tk.Tk):
         self.busy = False
         self.clean_on_launch = tk.BooleanVar(value=True)
         self.url_var = tk.StringVar(value=DEFAULT_URL)
+        codecs_cfg = load_codecs_config()
+        self.codecs_enabled = tk.BooleanVar(value=codecs_cfg["enabled"])
+        self.codecs_dir_var = tk.StringVar(value=codecs_cfg["codecs_dir"])
+        self.external_player_var = tk.StringVar(value=codecs_cfg["external_player"])
+        self.chromium_flags_var = tk.StringVar(value=codecs_cfg["chromium_flags"])
 
         self._build_layout()
         self.refresh_status()
@@ -287,6 +361,7 @@ class FrozenLauncher(tk.Tk):
         for key, label in (
             ("home", "●  Iniciar"),
             ("integrity", "✓  Integridade"),
+            ("codecs", "▸  Codecs (opcional)"),
             ("install", "↓  Instalação & Build"),
         ):
             btn = HoverButton(
@@ -321,6 +396,7 @@ class FrozenLauncher(tk.Tk):
         self.pages: dict[str, tk.Frame] = {}
         self._build_home_page()
         self._build_integrity_page()
+        self._build_codecs_page()
         self._build_install_page()
         self.show_page("home")
 
@@ -408,6 +484,181 @@ class FrozenLauncher(tk.Tk):
 
         self.integrity_list = tk.Frame(frame, bg=COLORS["bg"])
         self.integrity_list.pack(fill="both", expand=True, padx=32, pady=(0, 20))
+
+    def _build_codecs_page(self):
+        frame = tk.Frame(self.content, bg=COLORS["bg"])
+        self.pages["codecs"] = frame
+
+        tk.Label(
+            frame, text="Codecs de vídeo (opcional)", bg=COLORS["bg"], fg=COLORS["text"],
+            font=("Segoe UI", 18, "bold"), anchor="w",
+        ).pack(fill="x", padx=32, pady=(26, 4))
+        tk.Label(
+            frame,
+            text=(
+                "PySide6/QtWebEngine do PyPI vem sem codecs proprietários (H.264/MP4, AAC, Widevine) — "
+                "apenas formatos abertos (VP9, AV1, WebM, Opus). Por padrão nada é alterado."
+            ),
+            bg=COLORS["bg"], fg=COLORS["muted"], font=("Segoe UI", 9),
+            anchor="w", wraplength=540, justify="left",
+        ).pack(fill="x", padx=32, pady=(0, 12))
+
+        # Card: ferramentas de mídia detectadas no sistema
+        det_card = tk.Frame(frame, bg=COLORS["card"], highlightbackground=COLORS["border"], highlightthickness=1)
+        det_card.pack(fill="x", padx=32, pady=(0, 10))
+        det_top = tk.Frame(det_card, bg=COLORS["card"])
+        det_top.pack(fill="x", padx=16, pady=(10, 4))
+        tk.Label(
+            det_top, text="Ferramentas detectadas no PATH", bg=COLORS["card"], fg=COLORS["text"],
+            font=("Segoe UI", 9, "bold"), anchor="w",
+        ).pack(side="left")
+        HoverButton(
+            det_top, bg_normal=COLORS["log_bg"], bg_hover=COLORS["card_hover"], fg=COLORS["muted"],
+            text="Redetectar", font=("Segoe UI", 8), padx=10, pady=3,
+            command=self._refresh_codecs_detected,
+        ).pack(side="right")
+        self.codecs_detected_label = tk.Label(
+            det_card, text="Verificando...", bg=COLORS["card"], fg=COLORS["muted"],
+            font=("Consolas", 8), anchor="w", justify="left",
+        )
+        self.codecs_detected_label.pack(fill="x", padx=16, pady=(0, 10))
+
+        # Card: config opcional local (launcher_codecs.json)
+        card = tk.Frame(frame, bg=COLORS["card"], highlightbackground=COLORS["border"], highlightthickness=1)
+        card.pack(fill="x", padx=32, pady=(0, 12))
+
+        tk.Checkbutton(
+            card, text="Ativar configuração opcional ao iniciar pelo launcher",
+            variable=self.codecs_enabled, bg=COLORS["card"], fg=COLORS["text"],
+            selectcolor=COLORS["log_bg"], activebackground=COLORS["card"],
+            activeforeground=COLORS["text"], font=("Segoe UI", 9, "bold"), anchor="w",
+        ).pack(fill="x", padx=14, pady=(10, 8))
+
+        def _add_path_row(label_text: str, var: tk.StringVar, browse_cmd):
+            tk.Label(
+                card, text=label_text, bg=COLORS["card"], fg=COLORS["muted"],
+                font=("Segoe UI", 8), anchor="w",
+            ).pack(fill="x", padx=16, pady=(2, 2))
+            row = tk.Frame(card, bg=COLORS["card"])
+            row.pack(fill="x", padx=16, pady=(0, 6))
+            tk.Entry(
+                row, textvariable=var, bg=COLORS["log_bg"], fg=COLORS["text"],
+                insertbackground=COLORS["accent"], relief="flat", font=("Segoe UI", 9),
+                highlightbackground=COLORS["border"], highlightthickness=1,
+            ).pack(side="left", fill="x", expand=True, ipady=4)
+            HoverButton(
+                row, bg_normal=COLORS["log_bg"], bg_hover=COLORS["card_hover"], fg=COLORS["text"],
+                text="Procurar…", font=("Segoe UI", 8), padx=10, pady=4,
+                command=browse_cmd,
+            ).pack(side="left", padx=(8, 0))
+
+        _add_path_row(
+            "Pasta de codecs / FFmpeg (opcional — adicionada ao PATH só nesta execução):",
+            self.codecs_dir_var,
+            self._pick_codecs_dir,
+        )
+        _add_path_row(
+            "Player externo opcional (ex.: mpv.exe ou vlc.exe, para abrir URLs H.264/AAC):",
+            self.external_player_var,
+            self._pick_external_player,
+        )
+
+        tk.Label(
+            card, text="Flags extras do Chromium (QTWEBENGINE_CHROMIUM_FLAGS, opcional):",
+            bg=COLORS["card"], fg=COLORS["muted"], font=("Segoe UI", 8), anchor="w",
+        ).pack(fill="x", padx=16, pady=(2, 2))
+        tk.Entry(
+            card, textvariable=self.chromium_flags_var, bg=COLORS["log_bg"], fg=COLORS["text"],
+            insertbackground=COLORS["accent"], relief="flat", font=("Consolas", 9),
+            highlightbackground=COLORS["border"], highlightthickness=1,
+        ).pack(fill="x", padx=16, pady=(0, 12), ipady=4)
+
+        actions = tk.Frame(frame, bg=COLORS["bg"])
+        actions.pack(fill="x", padx=32, pady=(0, 8))
+        HoverButton(
+            actions, bg_normal=COLORS["accent"], bg_hover=COLORS["accent_hover"], fg=COLORS["accent_text"],
+            text="Salvar config", font=("Segoe UI", 9, "bold"), padx=16, pady=8,
+            command=self._save_codecs,
+        ).pack(side="left")
+        HoverButton(
+            actions, bg_normal=COLORS["card"], bg_hover=COLORS["card_hover"], fg=COLORS["text"],
+            text="Abrir URL no player", font=("Segoe UI", 9), padx=14, pady=8,
+            command=self._open_in_external_player,
+        ).pack(side="left", padx=(8, 0))
+        HoverButton(
+            actions, bg_normal=COLORS["card"], bg_hover=COLORS["card_hover"], fg=COLORS["warn"],
+            text="Restaurar padrão", font=("Segoe UI", 9), padx=14, pady=8,
+            command=self._reset_codecs,
+        ).pack(side="left", padx=(8, 0))
+
+        self.codecs_status = tk.Label(
+            frame, text="", bg=COLORS["bg"], fg=COLORS["muted"],
+            font=("Segoe UI", 9), anchor="w", wraplength=540, justify="left",
+        )
+        self.codecs_status.pack(fill="x", padx=32, pady=(2, 0))
+        self._refresh_codecs_detected()
+
+    def _refresh_codecs_detected(self):
+        tools = detect_media_tools()
+        parts = [f"{name}: {'OK (' + path + ')' if path else 'não encontrado'}" for name, path in tools.items()]
+        self.codecs_detected_label.configure(text="\n".join(parts))
+
+    def _pick_codecs_dir(self):
+        chosen = filedialog.askdirectory(title="Selecionar pasta de codecs / FFmpeg")
+        if chosen:
+            self.codecs_dir_var.set(chosen)
+
+    def _pick_external_player(self):
+        chosen = filedialog.askopenfilename(
+            title="Selecionar player externo (ex.: mpv.exe, vlc.exe)",
+            filetypes=[("Executáveis", "*.exe"), ("Todos os arquivos", "*.*")],
+        )
+        if chosen:
+            self.external_player_var.set(chosen)
+
+    def _save_codecs(self):
+        cfg = {
+            "enabled": self.codecs_enabled.get(),
+            "codecs_dir": self.codecs_dir_var.get().strip(),
+            "external_player": self.external_player_var.get().strip(),
+            "chromium_flags": self.chromium_flags_var.get().strip(),
+        }
+        save_codecs_config(cfg)
+        estado = "ativada" if cfg["enabled"] else "salva (desativada)"
+        self.codecs_status.configure(
+            text=f"Configuração {estado} em {CODECS_CONFIG_PATH.name}.",
+            fg=COLORS["ok"] if cfg["enabled"] else COLORS["muted"],
+        )
+        self._log(f"[CODECS] Config {estado}.")
+        self.refresh_status()
+
+    def _reset_codecs(self):
+        removed = clear_codecs_config()
+        defaults = default_codecs_config()
+        self.codecs_enabled.set(defaults["enabled"])
+        self.codecs_dir_var.set(defaults["codecs_dir"])
+        self.external_player_var.set(defaults["external_player"])
+        self.chromium_flags_var.set(defaults["chromium_flags"])
+        msg = "Padrão restaurado (launcher_codecs.json removido)." if removed else "Já está no padrão (sem config extra)."
+        self.codecs_status.configure(text=msg, fg=COLORS["muted"])
+        self._log(f"[CODECS] {msg}")
+        self.refresh_status()
+
+    def _open_in_external_player(self):
+        player = self.external_player_var.get().strip()
+        url = self.url_var.get().strip() or DEFAULT_URL
+        if not player or not Path(player).is_file():
+            self.codecs_status.configure(
+                text="Configure um executável válido de player externo (ex.: mpv.exe ou vlc.exe) antes.",
+                fg=COLORS["warn"],
+            )
+            return
+        try:
+            subprocess.Popen([player, url], cwd=str(ROOT))
+            self.codecs_status.configure(text=f"Aberto no player externo → {url}", fg=COLORS["ok"])
+            self._log(f"[CODECS] Player externo: {player} {url}")
+        except Exception as exc:
+            self.codecs_status.configure(text=f"Falha ao abrir player: {exc}", fg=COLORS["err"])
 
     def _build_install_page(self):
         frame = tk.Frame(self.content, bg=COLORS["bg"])
@@ -564,9 +815,12 @@ class FrozenLauncher(tk.Tk):
             self._log("[AVISO] Dependências ausentes e executável não encontrado. Use 'Instalar dependências' primeiro.")
             return
 
+        codecs_cfg = load_codecs_config()
+        launch_env = build_launch_env(codecs_cfg)
         try:
-            subprocess.Popen(cmd, cwd=str(ROOT))
-            self.status_banner.configure(text=f"Iniciado via {mode} → {url}", fg=COLORS["ok"])
+            subprocess.Popen(cmd, cwd=str(ROOT), env=launch_env)
+            suffix = " (codecs opcionais ativos)" if launch_env is not None else ""
+            self.status_banner.configure(text=f"Iniciado via {mode}{suffix} → {url}", fg=COLORS["ok"])
             self.refresh_status()
         except Exception as exc:
             self.status_banner.configure(text=f"Falha ao iniciar: {exc}", fg=COLORS["err"])
