@@ -151,6 +151,11 @@ class GlassButton(QWidget):
         self.setAccessibleName(text or "Abrir menu")
         self.setFont(font())
 
+    def setText(self, text: str):
+        self.text = text
+        self.setAccessibleName(text or "Botão")
+        self.update()
+
     def enterEvent(self, event):
         self.hovered = True
         self.update()
