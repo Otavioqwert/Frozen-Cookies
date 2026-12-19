@@ -33,10 +33,10 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QFileDialog,
+    QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame,
     QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from security_manager import SecurityManager, format_bytes
@@ -671,15 +671,38 @@ class BrowserWindow(QWidget):
         self.toggle.clicked.connect(self.toggle_menu)
         tgl_layout.addWidget(self.toggle)
 
-        # Panel – vertical sidebar, initially hidden, compact width
+        # Panel – vertical sidebar with smooth scroll when window is compact
         self.panel = GlassSurface(self)
         self.panel.hide()
         self.panel_effect = QGraphicsOpacityEffect(self.panel)
         self.panel_effect.setOpacity(1.0)
         self.panel.setGraphicsEffect(self.panel_effect)
-        pl_layout = QVBoxLayout(self.panel)
-        pl_layout.setContentsMargins(22, 22, 22, 22)
-        pl_layout.setSpacing(10)
+        panel_outer = QVBoxLayout(self.panel)
+        panel_outer.setContentsMargins(6, 10, 6, 10)
+        panel_outer.setSpacing(0)
+
+        self.panel_scroll = QScrollArea(self.panel)
+        self.panel_scroll.setWidgetResizable(True)
+        self.panel_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.panel_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.panel_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }"
+            "QScrollBar::handle:vertical { background: rgba(196, 208, 219, 95); border-radius: 3px; min-height: 28px; }"
+            "QScrollBar::handle:vertical:hover { background: rgba(196, 208, 219, 155); }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
+        self.panel_scroll.viewport().setStyleSheet("background: transparent;")
+        self.panel_content = QWidget()
+        self.panel_content.setStyleSheet("background: transparent;")
+        self.panel_scroll.setWidget(self.panel_content)
+        panel_outer.addWidget(self.panel_scroll)
+
+        pl_layout = QVBoxLayout(self.panel_content)
+        pl_layout.setContentsMargins(16, 12, 12, 12)
+        pl_layout.setSpacing(8)
 
         heading = DragLabel("frozen cookies")
         heading.setFont(font(16, True))
@@ -1031,10 +1054,10 @@ class BrowserWindow(QWidget):
         btny = h - m - btn if bottom else m
         if bottom:
             anchor = btny - 10
-            ph = min(640, max(220, anchor - 8))
+            ph = min(760, max(220, anchor - 8))
             pany = anchor - ph
         else:
-            ph = min(640, max(220, h - 86))
+            ph = min(760, max(220, h - 86))
             pany = btny + btn + 14
         panx = w - m - pw if right else m
         panx = min(max(panx, 8), max(8, w - pw - 8))
