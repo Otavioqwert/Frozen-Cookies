@@ -1,0 +1,52 @@
+name: Build Windows (Frozen Cookies)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Offline checks & selftest
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python core.py --selftest
+          python tests/run_offline_checks.py
+
+      - name: Build Windows portable folder (with --icon)
+        run: python build_windows.py
+
+      - name: Verify built executable selftest
+        env:
+          FROZEN_SELFTEST_LOG: ${{ runner.temp }}\frozen_selftest.log
+        run: |
+          .\dist\FrozenCookies\FrozenCookies.exe --selftest
+          if (Test-Path $env:FROZEN_SELFTEST_LOG) { Get-Content $env:FROZEN_SELFTEST_LOG }
+
+      - name: Package portable ZIP
+        run: Compress-Archive -Path dist\FrozenCookies -DestinationPath FrozenCookies-Windows-x64.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrozenCookies-Windows-x64
+          path: FrozenCookies-Windows-x64.zip
+          retention-days: 30

@@ -1,0 +1,40 @@
+{
+  "config_version": "2.1",
+  "default_category": "interaction_only",
+  "categories": {
+    "interaction_only": {
+      "description": "Somente salva após interação explícita do usuário. Base do navegador.",
+      "cookies_behavior": "allow_essential",
+      "auto_save_frozen": true,
+      "interaction_required": true,
+      "domains": []
+    },
+    "max_privacy": {
+      "description": "Máxima privacidade. Nenhum cookie salvo automaticamente.",
+      "cookies_behavior": "block_all",
+      "auto_save_frozen": false,
+      "interaction_required": false,
+      "domains": []
+    },
+    "day_to_day": {
+      "description": "Login normal Google/Microsoft/Work.",
+      "cookies_behavior": "allow_essential",
+      "auto_save_frozen": true,
+      "interaction_required": false,
+      "domains": [
+        "google.com",
+        "youtube.com",
+        "microsoft.com",
+        "outlook.com",
+        "github.com"
+      ]
+    },
+    "credential_save": {
+      "description": "Domínios onde login/senha podem ser salvos após interação.",
+      "cookies_behavior": "allow_essential",
+      "auto_save_frozen": true,
+      "interaction_required": true,
+      "domains": []
+    }
+  }
+}

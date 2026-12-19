@@ -1,0 +1,1160 @@
+"""Frozen Cookies: clean native Qt glass UI with solid contrast, no injected CSS.
+
+Features
+--------
+- Window with a real hamburger (☰) button that toggles a vertical sidebar.
+- Sidebar with search, privacy mode buttons, quick-favicons and "Fechar programa".
+- No opaque gray fills, no per-pixel alpha over unpredictable page content.
+- Cookie policy preserved from cookie_manager.py (interaction_only default).
+- Cookies saved only after user interaction.
+- Master‑password encrypted credentials via key_manager.py.
+
+Dependencies: PySide6 + QtWebEngine (installed via pip).
+"""
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from PySide6.QtCore import (
+    QEasingCurve, QEvent, QParallelAnimationGroup, QPoint, QPropertyAnimation,
+    QRect, QRectF, Qt, QTimer, QUrl, Signal,
+)
+from PySide6.QtGui import (
+    QColor, QFont, QKeySequence, QLinearGradient, QPainter, QShortcut,
+    QPainterPath, QPalette, QPen
+)
+from PySide6.QtNetwork import QNetworkCookie
+from PySide6.QtWebEngineCore import (
+    QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import (
+    QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
+    QVBoxLayout, QWidget
+)
+
+
+BASE = Path(__file__).resolve().parent
+
+# ── Colours & constants ──────────────────────────────────────────────────
+SIDEBAR_BG = QColor(18, 27, 40, 248)  # deep dark glass – solid enough for text
+TEXT_PRIMARY = QColor(245, 248, 252)  # near‑white
+TEXT_SECONDARY = QColor(156, 173, 188)  # muted
+ACCENT = QColor(91, 165, 232)  # clean blue accent
+BORDER = QColor(255, 255, 255, 35)  # faint border
+BUTTON_HOVER = QColor(255, 255, 255, 24)
+BUTTON_PRESSED = QColor(255, 255, 255, 30)
+BUTTON_SELECTED = QColor(30, 121, 153, 240)
+ICON_COLOR = QColor(210, 215, 220)
+
+# Slide direction of the opening/closing menu per dock corner.
+DOCK_OUTWARD = {
+    "top_left": (-28, -28),
+    "top_right": (28, -28),
+    "bottom_left": (-28, 28),
+    "bottom_right": (28, 28),
+}
+
+# Injected into every page/frame so scrollbars are invisible while wheel,
+# keyboard and touch scrolling keep working normally.
+SCROLLBAR_HIDE_JS = r"""
+(function () {
+  var STYLE_ID = "__fc_hide_scrollbars";
+  var CSS = [
+    "html, body, * { scrollbar-width: none !important; -ms-overflow-style: none !important; }",
+    "html::-webkit-scrollbar, body::-webkit-scrollbar, *::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; background: transparent !important; }"
+  ].join("\n");
+  function apply() {
+    var root = document.head || document.documentElement || document.body;
+    if (!root) return false;
+    var style = document.getElementById(STYLE_ID);
+    if (!style) {
+      style = document.createElement("style");
+      style.id = STYLE_ID;
+      root.appendChild(style);
+    }
+    if (style.textContent !== CSS) style.textContent = CSS;
+    return true;
+  }
+  if (!apply()) {
+    document.addEventListener("DOMContentLoaded", apply, { once: true });
+  }
+})();
+"""
+
+
+def font(size=10, bold=False):
+    return QFont("Segoe UI", size, QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+
+
+def rounded(painter, rect, radius=14):
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(rect), radius, radius)
+    return path
+
+
+# ── Glass surface widget ─────────────────────────────────────────────────
+class GlassSurface(QWidget):
+    """A small frosted‑glass panel with a solid dark background and a faint sheen.
+
+    The background is deliberately opaque‑enough that text and icons remain legible
+    over any webpage that may be behind it, avoiding the "feisty" transparent‑over‑busy‑page
+    problem entirely.
+    """
+
+    def __init__(self, parent=None, radius=16):
+        super().__init__(parent)
+        self.radius = radius
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAutoFillBackground(False)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        path = rounded(p, rect, self.radius)
+
+        # Solid dark frosted glass – guarantees contrast regardless of page behind
+        p.fillPath(path, SIDEBAR_BG)
+
+        # Subtle top‑edge sheen for depth
+        sheen = QLinearGradient(0, 0, 0, 35)
+        sheen.setColorAt(0, QColor(255, 255, 255, 12))
+        sheen.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillPath(path, sheen)
+
+        # Very faint border so the panel feels distinct but not harsh
+        p.setPen(QPen(BORDER, 1))
+        p.drawPath(path)
+
+
+# ── Glass button ─────────────────────────────────────────────────────────
+class GlassButton(QWidget):
+    """Owner‑painted tiny control; keyboard‑accessible; no external stylesheet."""
+
+    from PySide6.QtCore import Signal
+    clicked = Signal()
+
+    def __init__(self, text="", parent=None, hamburger=False, danger=False):
+        super().__init__(parent)
+        self.text = text
+        self.hamburger = hamburger
+        self.danger = danger
+        self.hovered = self.pressed = self.selected = False
+        self.setFixedHeight(36)
+        self.setMinimumWidth(36 if hamburger else 80)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(text or "Abrir menu")
+        self.setFont(font())
+
+    def enterEvent(self, event):
+        self.hovered = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self.hovered = self.pressed = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.pressed = True
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        fire = self.pressed and self.rect().contains(event.position().toPoint())
+        self.pressed = False
+        self.update()
+        if fire:
+            self.clicked.emit()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Space):
+            self.clicked.emit()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = rounded(p, self.rect().adjusted(1, 1, -1, -1), 9)
+
+        # Selected / hover / pressed states with solid contrast fills
+        if self.selected:
+            fill = BUTTON_SELECTED
+        elif self.pressed:
+            fill = BUTTON_PRESSED
+        elif self.hovered:
+            fill = BUTTON_HOVER
+        else:
+            fill = QColor(0, 0, 0, 0)  # transparent – only border/text drawn
+
+        p.fillPath(path, fill)
+        p.setPen(QPen(TEXT_PRIMARY if not self.danger else QColor(255, 132, 132), 1.3))
+        if self.hamburger:
+            x, y = self.width() // 2, self.height() // 2
+            for offset in (-5, 0, 5):
+                p.drawLine(x - 7, y + offset, x + 7, y + offset)
+        else:
+            p.setFont(self.font())
+            p.drawText(
+                self.rect().adjusted(10, 0, -8, 0),
+                Qt.AlignmentFlag.AlignVCenter,
+                self.text,
+            )
+        if self.hasFocus():
+            p.setPen(QPen(ACCENT, 2))
+            p.drawPath(path)
+
+
+# ── Supporting UI widgets ────────────────────────────────────────────────
+class DragLabel(QLabel):
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.window().windowHandle():
+            self.window().windowHandle().startSystemMove()
+
+
+# ── Frameless resize affordance ─────────────────────────────────────────
+class ResizeGrip(QWidget):
+    """Visible handle used exclusively to move the window."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(34, 34)
+        self._points_left = False
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.setToolTip("Arraste para mover a janela")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.window().windowHandle():
+            self.window().windowHandle().startSystemMove()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def set_points_left(self, points_left):
+        if self._points_left != points_left:
+            self._points_left = points_left
+            self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(18, 27, 40, 245))
+        p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 7, 7)
+        pen = QPen(QColor(245, 248, 252), 2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        if self._points_left:
+            p.translate(self.width(), 0)
+            p.scale(-1, 1)
+        p.drawLine(8, 9, 24, 9)
+        p.drawLine(24, 9, 24, 25)
+        p.drawLine(13, 14, 19, 14)
+        p.drawLine(19, 14, 19, 20)
+
+
+class ResizeEdge(QWidget):
+    """Invisible hit target that delegates resizing to the window manager."""
+    def __init__(self, parent, edges, cursor):
+        super().__init__(parent)
+        self.edges = edges
+        self.setCursor(cursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+
+    def mousePressEvent(self, event):
+        window = self.window()
+        if (event.button() == Qt.MouseButton.LeftButton and not window.isMaximized()
+                and window.windowHandle()):
+            window.windowHandle().startSystemResize(self.edges)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+
+# ── Main browser window ──────────────────────────────────────────────────
+
+class SecureWebPage(QWebEnginePage):
+    """Subclasse que bloqueia esquemas nao-HTTP e avisa o usuario."""
+    def acceptNavigationRequest(self, url, navigation_type, is_main_frame):
+        scheme = url.scheme().lower()
+        if scheme not in ("http", "https"):
+            # Avise visualmente via indicador de dominio
+            print(f"[SECURITY] Navegacao bloqueada para esquema: {scheme}")
+            # Tentar atualizar indicador se existir
+            return False
+        return super().acceptNavigationRequest(url, navigation_type, is_main_frame)
+
+    def createWindow(self, window_type):
+        print("[SECURITY] Janela popup bloqueada automaticamente.")
+        return None
+
+class BrowserWindow(QWidget):
+    def __init__(self, url="https://duckduckgo.com", manager=None):
+        super().__init__()
+        self.manager = manager
+        self.mode = "interaction_only"
+        self.interacted = set()
+        self.cookies = {}
+        self.loaded_domains = set()
+        self.cookie_error = False
+        self.setWindowTitle("Frozen Cookies")
+        # Frameless window – no native _ [ ] X title bar
+        self.setWindowFlags(
+            Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+        )
+        self.resize(1220, 840)
+        self.setMinimumSize(460, 600)
+
+        # Web engine – off‑the‑record, no persistent cookies / cache
+        self.profile = QWebEngineProfile(self)
+        self.profile.setPersistentCookiesPolicy(
+            QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
+        )
+        self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+
+        self.view = QWebEngineView(self)
+        self.page = SecureWebPage(self.profile, self.view)
+        self.view.setPage(self.page)
+        self._install_scrollbar_hiding()
+
+        # ── Security defaults (fail closed) ───────────────────────────────
+        web_settings = self.page.settings()
+        for attr_name, value in (
+            ("JavascriptCanOpenWindows", False),
+            ("JavascriptCanAccessClipboard", False),
+            ("JavascriptCanPaste", False),
+            ("ScreenCaptureEnabled", False),
+            ("ReadingFromCanvasEnabled", False),
+            ("NavigateOnDropEnabled", False),
+            ("AllowRunningInsecureContent", False),
+            ("LocalContentCanAccessFileUrls", False),
+            ("LocalContentCanAccessRemoteUrls", False),
+            ("WebRTCPublicInterfacesOnly", True),
+        ):
+            attr = getattr(QWebEngineSettings.WebAttribute, attr_name, None)
+            if attr is not None:
+                try:
+                    web_settings.setAttribute(attr, value)
+                except (AttributeError, TypeError):
+                    pass
+        try:
+            web_settings.setUnknownUrlSchemePolicy(
+                QWebEngineSettings.UnknownUrlSchemePolicy.DisallowUnknownUrlSchemes
+            )
+        except (AttributeError, TypeError):
+            pass
+        try:
+            self.profile.setPersistentPermissionsPolicy(
+                QWebEngineProfile.PersistentPermissionsPolicy.StoreInMemory
+            )
+        except (AttributeError, TypeError):
+            pass
+        self.page.featurePermissionRequested.connect(self.on_feature_permission_requested)
+        self.page.certificateError.connect(self._certificate_error)
+        self.profile.downloadRequested.connect(self.on_download_requested)
+
+        # Browser identity chrome: create before the first urlChanged callback.
+        self.site_identity = GlassSurface(self, radius=10)
+        # Prevent focus outline and accidental page scrolling
+        self.site_identity.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        identity_layout = QHBoxLayout(self.site_identity)
+        identity_layout.setContentsMargins(10, 4, 10, 4)
+        identity_layout.setSpacing(8)
+        self.security_indicator = QLabel("●  LOCAL")
+        self.security_indicator.setFont(font(9, True))
+        self.security_indicator.setStyleSheet("color: #C4D0DB; background: transparent;")
+        self.site_host_label = QLabel("Nova guia")
+        self.site_host_label.setFont(font(9))
+        self.site_host_label.setStyleSheet("color: #F5F8FC; background: transparent;")
+        identity_layout.addWidget(self.security_indicator)
+        identity_layout.addWidget(self.site_host_label)
+        self.site_identity.setFixedHeight(34)
+        self.site_identity.setMinimumWidth(170)
+        self.site_identity.setMaximumWidth(420)
+        # Floating identity pill (HTTPS/host). Ctrl+arrows move it.
+        self.identity_pos = QPoint(74, 19)
+        self._identity_follows_dock = True
+        self.identity_step = 40
+        self._identity_anim = None
+        self._view_key_pending = False
+        self._view_key_token = 0
+
+        self.view.urlChanged.connect(self.url_changed)
+        self.view.loadFinished.connect(lambda ok: None)  # no periodic refresh
+
+        # Dynamic cookie capture: track every cookie as it arrives/leaves.
+        store = self.profile.cookieStore()
+        store.cookieAdded.connect(self.cookie_added)
+        store.cookieRemoved.connect(self.cookie_removed)
+
+        # ── Chrome (hamburger + compact panel) ─────────────────────────────
+        # Hamburger button – top‑left
+        self.toggle_surface = GlassSurface(self, radius=12)
+        self.toggle_surface.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.toggle_surface.setFixedSize(40, 40)
+        tgl_layout = QVBoxLayout(self.toggle_surface)
+        tgl_layout.setContentsMargins(2, 2, 2, 2)
+        self.toggle = GlassButton(hamburger=True)
+        # Prevent focus rectangle and accidental page scroll when Shift+arrows are used for docking
+        self.toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.toggle.setToolTip("Menu · Alt+M")
+        self.toggle.clicked.connect(self.toggle_menu)
+        tgl_layout.addWidget(self.toggle)
+
+        # Panel – vertical sidebar, initially hidden, compact width
+        self.panel = GlassSurface(self)
+        self.panel.hide()
+        self.panel_effect = QGraphicsOpacityEffect(self.panel)
+        self.panel_effect.setOpacity(1.0)
+        self.panel.setGraphicsEffect(self.panel_effect)
+        pl_layout = QVBoxLayout(self.panel)
+        pl_layout.setContentsMargins(22, 22, 22, 22)
+        pl_layout.setSpacing(10)
+
+        heading = DragLabel("frozen cookies")
+        heading.setFont(font(16, True))
+        heading.setToolTip("Arraste para mover a janela")
+        self.color_label(heading)
+        pl_layout.addWidget(heading)
+
+        subtitle = QLabel("Seu espaço. Sua privacidade.")
+        subtitle.setFont(font(9))
+        self.color_label(subtitle)
+        pl_layout.addWidget(subtitle)
+        pl_layout.addSpacing(10)
+
+        # Address / search bar
+        self.address = QLineEdit()
+        self.address.setPlaceholderText("Pesquisar ou acessar site")
+        self.address.setFont(font(10))
+        self.address.setMinimumHeight(36)
+        self.address.setFrame(False)
+        palette = self.address.palette()
+        palette.setColor(QPalette.ColorRole.Base, QColor(255, 255, 255, 238))
+        palette.setColor(QPalette.ColorRole.Text, QColor(24, 39, 52))
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(83, 101, 116))
+        self.address.setPalette(palette)
+        self.address.returnPressed.connect(self.navigate)
+        pl_layout.addWidget(self.address)
+
+        # Buttons row: Search + Back / Reload
+        row = QHBoxLayout()
+        self.add_button(row, "Pesquisar  →", self.navigate)
+        self.add_button(row, "← Voltar", self.view.back)
+        self.add_button(row, "↻ Atualizar", self.view.reload)
+        pl_layout.addLayout(row)
+
+        # ── Privacy profile buttons (from categorias.json) ─────────────────
+        self.add_label(pl_layout, "PERFIS DE PRIVACIDADE")
+        self.mode_buttons = {}
+        manager = self.get_manager()
+        self.category_labels = {
+            "interaction_only": "✓  Somente após interação",
+            "max_privacy": "◌  Sem salvar cookies",
+            "day_to_day": "☀  Dia a dia (logins)",
+            "credential_save": "⚿  Salvamento de credenciais",
+        }
+        categories = []
+        if manager is not None:
+            try:
+                categories = list(manager.carregar_config().get("categories", {}).keys())
+            except Exception as exc:
+                print(f"[FRIO] Categorias indisponíveis: {exc}")
+        if not categories:
+            categories = ["interaction_only", "max_privacy"]
+        for mode in categories:
+            text = self.category_labels.get(mode, f"☰  {mode}")
+            b = self.add_button(pl_layout, text, lambda m=mode: self.set_mode(m))
+            self.mode_buttons[mode] = b
+        self.mode = None
+        self.set_mode("interaction_only")
+
+        # ── Quick favicons / shortcuts ────────────────────────────────────
+        self.add_label(pl_layout, "ATALHOS")
+        self.add_button(pl_layout, "◉  DuckDuckGo", lambda: self.view.setUrl(QUrl("https://duckduckgo.com")))
+        self.add_button(pl_layout, "◈  GitHub", lambda: self.view.setUrl(QUrl("https://github.com")))
+
+        pl_layout.addSpacing(12)
+
+        # ── System controls ───────────────────────────────────────────────
+        self.add_button(pl_layout, "⤢  Maximizar / restaurar", self.toggle_maximized)
+        self.add_button(pl_layout, "Fechar programa", self.close, danger=True)
+
+        # ── Keyboard shortcuts ────────────────────────────────────────────
+        self.shortcuts = []
+        for keys, action in [
+            ("Alt+M", self.toggle_menu),
+            ("Escape", self.hide_menu),
+            ("Ctrl+L", self.focus_search),
+            ("F11", self.toggle_maximized),
+        ]:
+            shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut.activated.connect(action)
+            self.shortcuts.append(shortcut)
+
+        # Sandwich menu dock: top_left | top_right | bottom_left | bottom_right
+        self.dock = "top_left"
+        self._sandwich_open = False
+        self._sandwich_anim = None
+        self._sandwich_anim_id = 0
+        self._dock_keys_down = set()
+
+        # Event filter – prevent menu clicks from counting as site interaction
+        QApplication.instance().installEventFilter(self)
+
+        self.grip = ResizeGrip(self)
+        T, B, L, R = (Qt.Edge.TopEdge, Qt.Edge.BottomEdge,
+                      Qt.Edge.LeftEdge, Qt.Edge.RightEdge)
+        self.resize_edges = [
+            ResizeEdge(self, T, Qt.CursorShape.SizeVerCursor),
+            ResizeEdge(self, B, Qt.CursorShape.SizeVerCursor),
+            ResizeEdge(self, L, Qt.CursorShape.SizeHorCursor),
+            ResizeEdge(self, R, Qt.CursorShape.SizeHorCursor),
+            ResizeEdge(self, T | L, Qt.CursorShape.SizeFDiagCursor),
+            ResizeEdge(self, B | R, Qt.CursorShape.SizeFDiagCursor),
+            ResizeEdge(self, T | R, Qt.CursorShape.SizeBDiagCursor),
+            ResizeEdge(self, B | L, Qt.CursorShape.SizeBDiagCursor),
+        ]
+
+        # Position chrome initially
+        self.position_chrome()
+
+        # Load the requested URL
+        self.view.setUrl(QUrl.fromUserInput(url))
+
+    # ── Helpers ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def color_label(label):
+        pal = label.palette()
+        pal.setColor(QPalette.ColorRole.WindowText, TEXT_PRIMARY)
+        label.setPalette(pal)
+
+    @staticmethod
+    def add_label(layout, text):
+        lbl = QLabel(text)
+        lbl.setFont(font(8, True))
+        pal = lbl.palette()
+        pal.setColor(QPalette.ColorRole.WindowText, TEXT_PRIMARY)
+        lbl.setPalette(pal)
+        layout.addSpacing(6)
+        layout.addWidget(lbl)
+
+    @staticmethod
+    def add_button(layout, text, action, danger=False):
+        btn = GlassButton(text, danger=danger)
+        btn.clicked.connect(action)
+        layout.addWidget(btn)
+        return btn
+
+    # ── Chrome geometry ──────────────────────────────────────────────────
+
+    def position_chrome(self, animate_identity=False):
+        # Browser view fills the window
+        self.view.setGeometry(self.rect())
+        btn, panel = self._sandwich_rects()
+        self.toggle_surface.move(btn.topLeft())
+        # Real-domain/security identity remains visible in the browser chrome.
+        if hasattr(self, "site_identity"):
+            self._place_identity(animate=animate_identity)
+            self.site_identity.raise_()
+        # Compact panel docked together with the hamburger button
+        if self._sandwich_anim is None:
+            self.panel.setGeometry(panel)
+        self.panel.raise_()
+        self.toggle_surface.raise_()
+        if hasattr(self, "grip"):
+            grip_x = 10 if self.dock.endswith("right") else self.width() - 44
+            self.grip.move(grip_x, 10)
+            self.grip.set_points_left(self.dock.endswith("right"))
+            self.grip.raise_()
+            w, h, m = self.width(), self.height(), 7
+            geometries = [
+                (m, 0, max(0, w - 2*m), m), (m, h-m, max(0, w - 2*m), m),
+                (0, m, m, max(0, h - 2*m)), (w-m, m, m, max(0, h - 2*m)),
+                (0, 0, m, m), (w-m, h-m, m, m),
+                (w-m, 0, m, m), (0, h-m, m, m),
+            ]
+            for edge, geometry in zip(self.resize_edges, geometries):
+                edge.setGeometry(*geometry)
+                edge.raise_()
+
+    def resizeEvent(self, event):
+        self._stop_sandwich_anim()
+        self.panel_effect.setOpacity(1.0)
+        if not self._sandwich_open:
+            self.panel.hide()
+        self.position_chrome()
+        super().resizeEvent(event)
+
+    # ── Floating identity pill (HTTPS / domain) ──────────────────────────
+
+    def _identity_size(self):
+        hint = self.site_identity.sizeHint()
+        return min(max(hint.width(), 170), 420), 34
+
+    def _clamp_identity_pos(self, x, y):
+        width, height = self._identity_size()
+        max_x = max(8, self.width() - width - 8)
+        max_y = max(8, self.height() - height - 8)
+        return QPoint(min(max(x, 8), max_x), min(max(y, 8), max_y))
+
+    def _identity_geometry(self, pos=None):
+        width, height = self._identity_size()
+        if pos is None:
+            pos = self._default_identity_pos() if self._identity_follows_dock else self.identity_pos
+        base = pos
+        max_x = max(8, self.width() - width - 8)
+        max_y = max(8, self.height() - height - 8)
+        x = min(max(base.x(), 8), max_x)
+        y = min(max(base.y(), 8), max_y)
+        return QRect(x, y, width, height)
+
+    def _stop_identity_anim(self):
+        if self._identity_anim is not None:
+            try:
+                self._identity_anim.finished.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            self._identity_anim.stop()
+            self._identity_anim.deleteLater()
+            self._identity_anim = None
+
+    def _place_identity(self, animate=False):
+        target = self._identity_geometry()
+        self._stop_identity_anim()
+        if (not animate or not self.site_identity.isVisible()
+                or self.site_identity.geometry() == target):
+            self.site_identity.setGeometry(target)
+            return
+        start = self.site_identity.geometry()
+        anim = QPropertyAnimation(self.site_identity, b"geometry", self)
+        anim.setDuration(200)
+        anim.setStartValue(start)
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.finished.connect(self._finish_identity_anim)
+        self._identity_anim = anim
+        anim.start()
+
+    def _finish_identity_anim(self):
+        anim = self._identity_anim
+        self._identity_anim = None
+        if anim is not None:
+            anim.deleteLater()
+        self.site_identity.setGeometry(self._identity_geometry())
+
+    def move_identity_by(self, dx, dy):
+        """Move the identity pill, clamped inside the window."""
+        current = self._identity_geometry()
+        point = self._clamp_identity_pos(current.x() + dx, current.y() + dy)
+        self._identity_follows_dock = False
+        self.identity_pos = point
+        self._stop_identity_anim()
+        self.site_identity.setGeometry(self._identity_geometry(point))
+        self.site_identity.raise_()
+        return True
+
+    # ── Sandwich menu: dock corners + animated open/close ────────────────
+
+    def _sandwich_rects(self):
+        """Button and panel rects for the current dock corner."""
+        w, h = self.width(), self.height()
+        m, btn, pw = 16, 40, 318
+        right = self.dock.endswith("right")
+        bottom = self.dock.startswith("bottom")
+        btnx = w - m - btn if right else m
+        btny = h - m - btn if bottom else m
+        if bottom:
+            anchor = btny - 10
+            ph = min(640, max(220, anchor - 8))
+            pany = anchor - ph
+        else:
+            ph = min(640, max(220, h - 86))
+            pany = btny + btn + 14
+        panx = w - m - pw if right else m
+        panx = min(max(panx, 8), max(8, w - pw - 8))
+        pany = max(8, pany)
+        return QRect(btnx, btny, btn, btn), QRect(panx, pany, pw, ph)
+
+    def _stop_sandwich_anim(self):
+        self._sandwich_anim_id += 1
+        if self._sandwich_anim is not None:
+            try:
+                self._sandwich_anim.finished.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            self._sandwich_anim.stop()
+            self._sandwich_anim.deleteLater()
+            self._sandwich_anim = None
+
+    def _finish_sandwich_anim(self, anim_id, opening):
+        if anim_id != self._sandwich_anim_id:
+            return
+        anim = self._sandwich_anim
+        self._sandwich_anim = None
+        if anim is not None:
+            anim.deleteLater()
+        self.panel_effect.setOpacity(1.0)
+        _, target = self._sandwich_rects()
+        if opening:
+            if self._sandwich_open:
+                self.panel.setGeometry(target)
+        elif not self._sandwich_open:
+            self.panel.hide()
+            self.panel.setGeometry(target)
+
+    def show_menu(self):
+        self._stop_sandwich_anim()
+        self._sandwich_open = True
+        _, target = self._sandwich_rects()
+        self.panel_effect.setOpacity(1.0)
+        if self.panel.isVisible():
+            self.panel.setGeometry(target)
+            self.panel.raise_()
+        else:
+            dx, dy = DOCK_OUTWARD[self.dock]
+            start = target.translated(dx, dy)
+            self.panel.setGeometry(start)
+            self.panel_effect.setOpacity(0.0)
+            self.panel.show()
+            self.panel.raise_()
+            group = QParallelAnimationGroup(self)
+            geo = QPropertyAnimation(self.panel, b"geometry", group)
+            geo.setDuration(180)
+            geo.setStartValue(start)
+            geo.setEndValue(target)
+            geo.setEasingCurve(QEasingCurve.Type.OutCubic)
+            fade = QPropertyAnimation(self.panel_effect, b"opacity", group)
+            fade.setDuration(180)
+            fade.setStartValue(0.0)
+            fade.setEndValue(1.0)
+            fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+            group.addAnimation(geo)
+            group.addAnimation(fade)
+            anim_id = self._sandwich_anim_id
+            group.finished.connect(lambda: self._finish_sandwich_anim(anim_id, True))
+            self._sandwich_anim = group
+            group.start()
+        self.toggle_surface.raise_()
+        self.address.setFocus()
+
+    def hide_menu(self):
+        self._sandwich_open = False
+        self._stop_sandwich_anim()
+        if not self.panel.isVisible():
+            self.panel_effect.setOpacity(1.0)
+            self.view.setFocus()
+            return
+        start = self.panel.geometry()
+        dx, dy = DOCK_OUTWARD[self.dock]
+        end = start.translated(dx, dy)
+        group = QParallelAnimationGroup(self)
+        geo = QPropertyAnimation(self.panel, b"geometry", group)
+        geo.setDuration(130)
+        geo.setStartValue(start)
+        geo.setEndValue(end)
+        geo.setEasingCurve(QEasingCurve.Type.InCubic)
+        fade = QPropertyAnimation(self.panel_effect, b"opacity", group)
+        fade.setDuration(130)
+        fade.setStartValue(self.panel_effect.opacity())
+        fade.setEndValue(0.0)
+        fade.setEasingCurve(QEasingCurve.Type.InCubic)
+        group.addAnimation(geo)
+        group.addAnimation(fade)
+        anim_id = self._sandwich_anim_id
+        group.finished.connect(lambda: self._finish_sandwich_anim(anim_id, False))
+        self._sandwich_anim = group
+        group.start()
+        self.view.setFocus()
+
+    def toggle_menu(self):
+        if self._sandwich_open:
+            self.hide_menu()
+        else:
+            self.show_menu()
+
+    def focus_search(self):
+        self.show_menu()
+        self.address.setFocus()
+        self.address.selectAll()
+
+    def set_dock_from_key(self, key):
+        right = self.dock.endswith("right")
+        bottom = self.dock.startswith("bottom")
+        if key == Qt.Key.Key_Right:
+            right = True
+        elif key == Qt.Key.Key_Left:
+            right = False
+        elif key == Qt.Key.Key_Down:
+            bottom = True
+        elif key == Qt.Key.Key_Up:
+            bottom = False
+        else:
+            return False
+        name = ("bottom_" if bottom else "top_") + ("right" if right else "left")
+        if name == self.dock:
+            return False
+        self.dock = name
+        self._stop_sandwich_anim()
+        self.panel_effect.setOpacity(1.0)
+        if not self._sandwich_open:
+            self.panel.hide()
+        self._identity_follows_dock = True
+        self.position_chrome(animate_identity=True)
+        return True
+
+    def _default_identity_pos(self):
+        btn, _ = self._sandwich_rects()
+        width, height = self._identity_size()
+        if self.dock.endswith("right"):
+            x = btn.x() - 18 - width
+        else:
+            x = btn.x() + btn.width() + 18
+        y = btn.y() + (btn.height() - height) // 2
+        return self._clamp_identity_pos(x, y)
+
+    def toggle_maximized(self):
+        self.showNormal() if self.isMaximized() else self.showMaximized()
+
+    # ── Navigation ───────────────────────────────────────────────────────
+    def navigate(self):
+        value = self.address.text().strip()
+        if not value:
+            return
+        if " " not in value and ("." in value or value.startswith(("http://", "https://", "localhost"))):
+            url = QUrl.fromUserInput(value)
+            if url.scheme() not in ("http", "https"):
+                return
+        else:
+            url = QUrl("https://duckduckgo.com/?q=" + quote(value, safe=""))
+        self.view.setUrl(url)
+        self.hide_menu()
+
+    # ── Privacy mode ─────────────────────────────────────────────────────
+    def set_mode(self, mode):
+        self.mode = mode
+        for key, btn in getattr(self, "mode_buttons", {}).items():
+            btn.selected = key == mode
+            btn.update()
+        # QtWebEngine has no reliable global cookie-block switch. In the strict
+        # profile we clear the current jar, skip restoration, and remove each
+        # cookie as soon as the store reports it.
+        if mode == "max_privacy":
+            self.profile.cookieStore().deleteAllCookies()
+            self.cookies.clear()
+            print("[FRIO] Perfil máx_privacy: sessão limpa; novos cookies são removidos.")
+        elif mode == "interaction_only":
+            print("[FRIO] Perfil: cookies salvos somente após interação.")
+        elif mode == "day_to_day":
+            print("[FRIO] Perfil dia a dia: salvar automaticamente.")
+
+    # ── Event filtering – menu interaction does NOT count as site interaction ─
+    @staticmethod
+    def _focus_is_text_input(widget):
+        return isinstance(widget, QLineEdit)
+
+    def _page_has_text_focus(self, callback):
+        code = (
+            "(function(){var e=document.activeElement; if(!e) return false;"
+            "var t=(e.tagName||'').toLowerCase();"
+            "return t==='input'||t==='textarea'||t==='select'||"
+            "e.isContentEditable||e.getAttribute('role')==='textbox';})()"
+        )
+        self.page.runJavaScript(code, lambda result: callback(bool(result)))
+
+    @staticmethod
+    def _is_dock_key(event):
+        mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        return mods == Qt.KeyboardModifier.ShiftModifier and event.key() in (
+            Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
+        )
+
+    def _handle_sandwich_key(self, event):
+        """Shift+arrows dock the sandwich menu in one of four corners."""
+        if not self._is_dock_key(event):
+            return False
+        focus = QApplication.focusWidget()
+        if self._focus_is_text_input(focus):
+            # Keep Shift+arrows for text selection in the address bar.
+            return False
+        if focus is not None and focus is not self and not self.isAncestorOf(focus):
+            return False
+        # Shift+arrows belong to the chrome, including over editable web content.
+        # Consume even a no-op at the current edge: never forward it to the site.
+        self._dock_keys_down.add(event.key())
+        self.set_dock_from_key(event.key())
+        event.accept()
+        return True
+
+    def _handle_identity_key(self, event):
+        mods = event.modifiers()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        blocked = (
+            Qt.KeyboardModifier.ShiftModifier
+            | Qt.KeyboardModifier.AltModifier
+            | Qt.KeyboardModifier.MetaModifier
+        )
+        if not (mods & ctrl) or (mods & blocked):
+            return False
+        delta = {
+            Qt.Key.Key_Left: (-self.identity_step, 0),
+            Qt.Key.Key_Right: (self.identity_step, 0),
+            Qt.Key.Key_Up: (0, -self.identity_step),
+            Qt.Key.Key_Down: (0, self.identity_step),
+        }.get(event.key())
+        if delta is None:
+            return False
+        focus = QApplication.focusWidget()
+        if self._focus_is_text_input(focus):
+            # Keep Shift+arrows for text selection in the address bar.
+            return False
+        view = getattr(self, "view", None)
+        in_view = view is not None and (
+            focus is view
+            or (focus is not None and (focus is view.focusProxy() or view.isAncestorOf(focus)))
+        )
+        if in_view:
+            # Only move when no editable field inside the page has focus. The key
+            # event still reaches the page so typing/selection is unaffected.
+            # QtWebEngine delivers the same key twice (QWindow + focus proxy), so
+            # keep a single async check in flight per key press.
+            if self._view_key_pending:
+                return False
+            self._view_key_pending = True
+            self._view_key_token += 1
+            token = self._view_key_token
+
+            def maybe_move(editable):
+                if token != self._view_key_token:
+                    return
+                self._view_key_pending = False
+                if not editable:
+                    self.move_identity_by(*delta)
+
+            def expire():
+                if token == self._view_key_token:
+                    self._view_key_pending = False
+
+            try:
+                self._page_has_text_focus(maybe_move)
+            except RuntimeError:
+                self._view_key_pending = False
+                return False
+            QTimer.singleShot(700, expire)
+            return False
+        if focus is not None and focus is not self and not self.isAncestorOf(focus):
+            return False
+        self.move_identity_by(*delta)
+        return True
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.WindowDeactivate and obj is self:
+            self._dock_keys_down.clear()
+        if event.type() == QEvent.Type.KeyRelease and event.key() in self._dock_keys_down:
+            # Match the press even when Shift was released before the arrow.
+            if not event.isAutoRepeat():
+                self._dock_keys_down.discard(event.key())
+            event.accept()
+            return True
+        if event.type() == QEvent.Type.ShortcutOverride and self._is_dock_key(event):
+            focus = QApplication.focusWidget()
+            if (not self._focus_is_text_input(focus)
+                    and (focus is None or focus is self or self.isAncestorOf(focus))):
+                event.accept()
+                return True
+        if event.type() == QEvent.Type.KeyPress:
+            if self._handle_sandwich_key(event):
+                return True
+            if self._handle_identity_key(event):
+                return True
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress, QEvent.Type.TouchBegin):
+            target = obj
+            while target is not None:
+                if target is self.view:
+                    host = self.view.url().host()
+                    if host:
+                        self.interacted.add(host)
+                    break
+                target = target.parent() if hasattr(target, "parent") else None
+        return False
+
+    # ── Security handlers ────────────────────────────────────────────────
+    def on_feature_permission_requested(self, origin, feature):
+        """Explicitly deny camera/mic/location/notifications etc. by default."""
+        try:
+            self.page.setFeaturePermission(
+                origin,
+                feature,
+                QWebEnginePage.PermissionPolicy.PermissionDeniedByUser,
+            )
+        except (AttributeError, TypeError):
+            pass
+        try:
+            print(f"[SECURITY] Permissao negada: {origin.host() or origin.toString()} feature={feature}")
+        except Exception:
+            print("[SECURITY] Permissao negada")
+
+    def on_download_requested(self, download):
+        """Cancel downloads by default until an explicit native confirmation exists."""
+        try:
+            name = download.suggestedFileName() if hasattr(download, "suggestedFileName") else ""
+            host = download.url().host() if hasattr(download, "url") else ""
+        except Exception:
+            name, host = "", ""
+        try:
+            download.cancel()
+        except Exception:
+            pass
+        print(f"[SECURITY] Download bloqueado: {name or '(sem nome)'} de {host or '(origem desconhecida)'}")
+
+    def _certificate_error(self, error):
+        """Reject any certificate error; never bypass, and show a visible warning."""
+        try:
+            self.security_indicator.setText("!  CERTIFICADO")
+            self.security_indicator.setStyleSheet("color: #FF6B6B; background: transparent;")
+            self.site_identity.setToolTip(
+                "Erro de certificado: a conexao NAO e confiavel. A navegacao foi rejeitada."
+                " · Ctrl + setas move este indicador"
+            )
+            self.site_identity.adjustSize()
+        except Exception:
+            pass
+        try:
+            error.rejectCertificate()
+        except Exception:
+            pass
+        print("[SECURITY] Erro de certificado rejeitado.")
+
+    # ── Page cosmetics ───────────────────────────────────────────────────
+    def _install_scrollbar_hiding(self):
+        """Hide page scrollbars via CSS while keeping real scrolling."""
+        script = QWebEngineScript()
+        script.setName("frozen-cookies-hide-scrollbars")
+        script.setSourceCode(SCROLLBAR_HIDE_JS)
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        script.setRunsOnSubFrames(True)
+        self.page.scripts().insert(script)
+
+    # ── Cookie persistence ───────────────────────────────────────────────
+    def get_manager(self):
+        if self.manager is None and not self.cookie_error:
+            try:
+                self.manager = importlib.import_module("cookie_manager")
+            except Exception as exc:
+                self.cookie_error = True
+                print(f"[FRIO] Persistência indisponível: {exc}")
+        return self.manager
+
+    def url_changed(self, url):
+        host = url.host()
+        scheme = url.scheme().lower()
+        self.site_host_label.setText(host or "Nova guia")
+        # Atualizar indicador de segurança
+        if scheme == "https":
+            self.security_indicator.setText("●  HTTPS")
+            self.security_indicator.setStyleSheet("color: #7FE0AA; background: transparent;")
+            self.site_identity.setToolTip("Conexao HTTPS. Isso protege o transporte, mas nao garante que o site seja legítimo. · Ctrl + setas move este indicador")
+        elif scheme == "http":
+            self.security_indicator.setText("!  HTTP")
+            self.security_indicator.setStyleSheet("color: #FFB454; background: transparent;")
+            self.site_identity.setToolTip("Conexao sem HTTPS: dados podem ser observados ou alterados na rede. · Ctrl + setas move este indicador")
+        else:
+            label = scheme.upper() if scheme else "LOCAL"
+            self.security_indicator.setText(f"●  {label}")
+            self.security_indicator.setStyleSheet("color: #C4D0DB; background: transparent;")
+            self.site_identity.setToolTip("Esquema de pagina: " + (scheme or "local") + " · Ctrl + setas move este indicador")
+        self.position_chrome(animate_identity=True)
+        if not host or host in self.loaded_domains:
+            return
+        self.loaded_domains.add(host)
+        manager = self.get_manager()
+        if manager is None:
+            return
+        if self.mode == "max_privacy":
+            return
+        for item in manager.carregar_cookie_frio(host) or []:
+            if not isinstance(item, dict) or "raw" not in item:
+                continue
+            for cookie in QNetworkCookie.parseCookies(item["raw"].encode("utf-8")):
+                domain = cookie.domain().lstrip(".")
+                if not domain or host == domain or host.endswith("." + domain):
+                    self.profile.cookieStore().setCookie(cookie, url)
+
+    @staticmethod
+    def cookie_key(cookie):
+        return (cookie.domain(), cookie.path(), bytes(cookie.name()))
+
+    def cookie_added(self, cookie):
+        # Keep the in-memory mirror current instead of discovering cookies only
+        # at shutdown. Strict privacy deletes received cookies immediately.
+        if self.mode == "max_privacy":
+            self.profile.cookieStore().deleteCookie(cookie)
+            return
+        self.cookies[self.cookie_key(cookie)] = QNetworkCookie(cookie)
+
+    def cookie_removed(self, cookie):
+        self.cookies.pop(self.cookie_key(cookie), None)
+
+    def closeEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
+        self._stop_identity_anim()
+        self._stop_sandwich_anim()
+        self.panel_effect.setOpacity(1.0)
+        self.panel.hide()
+        manager = self.get_manager()
+        if manager is not None and self.mode != "max_privacy" and self.mode is not None:
+            config = manager.carregar_config()
+            for host in self.loaded_domains:
+                interacted = host in self.interacted
+                # The active menu profile is global for this browser session.
+                # Fall back to the domain category only if no menu choice exists.
+                category = self.mode or manager.dominio_em_categoria(host, config)
+                policy = config.get("categories", {}).get(category, {})
+                if not policy.get("auto_save_frozen", False):
+                    continue
+                if policy.get("interaction_required", False) and not interacted:
+                    continue
+                records = []
+                for cookie in self.cookies.values():
+                    domain = cookie.domain().lstrip(".")
+                    if host == domain or host.endswith("." + domain):
+                        raw = bytes(cookie.toRawForm(QNetworkCookie.RawForm.Full)).decode("utf-8", errors="replace")
+                        records.append({"raw": raw})
+                manager.salvar_cookie_frio(host, records, force=True)
+        event.accept()
+
+
+# ── Public entry‑point ───────────────────────────────────────────────────
+def start_browser(url="https://duckduckgo.com"):
+    import ctypes
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FrozenCookies.Browser")
+    except Exception:
+        pass
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("Frozen Cookies")
+    try:
+        import app_paths
+        ico = app_paths.resource_dir() / "frozen_cookies.ico"
+        if not ico.is_file():
+            ico = Path(__file__).resolve().parent / "frozen_cookies.ico"
+        if ico.is_file():
+            icon = QIcon(str(ico))
+            app.setWindowIcon(icon)
+    except Exception:
+        icon = None
+    window = BrowserWindow(url)
+    if icon is not None:
+        window.setWindowIcon(icon)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(start_browser())

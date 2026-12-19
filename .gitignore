@@ -1,0 +1,24 @@
+# .gitignore para Frozen Cookies
+# Ignora segredos locais, chaves de criptografia, sessões e artefatos de build
+
+master.key
+salt.bin
+*.enc
+*.lzma
+frozen_cookies/
+version_db/
+snapshots/
+backups/
+workspace_hardened/
+.blind_index/
+*.pyc
+__pycache__/
+.vscode/
+.idea/
+.trash/
+build/
+dist/
+FrozenCookies.spec
+*.bak
+*.bak_*
+*.lnk
