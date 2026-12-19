@@ -1045,6 +1045,10 @@ class BrowserWindow(QWidget):
         if self._webgl_enabled:
             actual = _apply_webgl(False)
             print(f"[SECURITY] WebGL desativado pelo usuario (testAttribute={actual}).")
+            try:
+                self.view.triggerPageAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
+            except Exception:
+                self.view.reload()
             return
 
         host = self.view.url().host() or "este site"
