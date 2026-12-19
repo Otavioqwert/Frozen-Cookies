@@ -301,34 +301,112 @@ class DownloadsManagerDialog(QDialog):
         super().__init__(parent)
         self.security = security_manager
         self.setWindowTitle("Frozen Cookies — Downloads (Local)")
-        self.resize(740, 320)
+        self.resize(860, 340)
 
         layout = QVBoxLayout(self)
         self.info_label = QLabel("")
         layout.addWidget(self.info_label)
 
-        self.table = QTableWidget(0, 5, self)
-        self.table.setHorizontalHeaderLabels(["Arquivo", "Status", "Tamanho / Prog.", "MotW", "SHA-256"])
+        self.table = QTableWidget(0, 6, self)
+        self.table.setHorizontalHeaderLabels(
+            ["Arquivo", "Status", "Tamanho / Prog.", "MotW", "SHA-256", "Defender"]
+        )
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col in (1, 2, 3, 4):
+        for col in (1, 2, 3, 4, 5):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.table)
 
         btn_row = QHBoxLayout()
-        open_btn = QPushButton("Abrir pasta de downloads", self)
+        copy_sha_btn = QPushButton("Copiar SHA-256", self)
+        copy_sha_btn.clicked.connect(self._copy_sha256)
+        sites_btn = QPushButton("Sites de consulta…", self)
+        sites_btn.clicked.connect(self._show_reputation_sites)
+        defender_btn = QPushButton("Verificar (Defender)", self)
+        defender_btn.clicked.connect(self._scan_defender)
+        open_btn = QPushButton("Abrir pasta", self)
         open_btn.clicked.connect(self._open_folder)
         clear_btn = QPushButton("Limpar concluídos", self)
         clear_btn.clicked.connect(self._clear_finished)
         close_btn = QPushButton("Fechar", self)
         close_btn.clicked.connect(self.close)
+        btn_row.addWidget(copy_sha_btn)
+        btn_row.addWidget(sites_btn)
+        btn_row.addWidget(defender_btn)
         btn_row.addWidget(open_btn)
         btn_row.addWidget(clear_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
+
+    def _selected_entry(self):
+        items = list(reversed(self.security.downloads))
+        row = self.table.currentRow()
+        if row < 0 or row >= len(items):
+            return None
+        return items[row]
+
+    def _copy_sha256(self):
+        entry = self._selected_entry()
+        if entry is None:
+            QMessageBox.information(self, "Copiar SHA-256", "Selecione um download na tabela primeiro.")
+            return
+        full_hash = entry.get("sha256_full", "")
+        if not full_hash:
+            QMessageBox.information(self, "Copiar SHA-256", "SHA-256 ainda não disponível para este item.")
+            return
+        QApplication.clipboard().setText(full_hash)
+        self.info_label.setText(f"SHA-256 copiado para a área de transferência: {full_hash[:16]}…")
+
+    def _show_reputation_sites(self):
+        entry = self._selected_entry()
+        if entry is None or not entry.get("sha256_full"):
+            QMessageBox.information(
+                self,
+                "Sites de consulta",
+                "Selecione um download concluído (com SHA-256) para consultar pelo hash.",
+            )
+            return
+        full_hash = entry["sha256_full"]
+        QApplication.clipboard().setText(full_hash)
+        lines = [
+            f"SHA-256 copiado: {full_hash[:16]}…",
+            "Nada é enviado automaticamente. Escolha manualmente onde consultar o hash:",
+            "",
+        ]
+        for label, tmpl in self.security.reputation_sites():
+            lines.append(f"• {label}: {tmpl.format(sha256=full_hash)}")
+        QMessageBox.information(self, "Consulta manual por SHA-256", "\n".join(lines))
+
+    def _scan_defender(self):
+        entry = self._selected_entry()
+        if entry is None:
+            QMessageBox.information(self, "Verificar (Defender)", "Selecione um download na tabela primeiro.")
+            return
+        file_path = entry.get("path", "")
+        if not file_path or not Path(file_path).is_file():
+            QMessageBox.warning(self, "Verificar (Defender)", "Arquivo não encontrado no disco.")
+            return
+        if entry.get("defender") == "Verificando…":
+            return
+        entry["defender"] = "Verificando…"
+        self.refresh()
+
+        import threading
+
+        def _worker():
+            status, detail = self.security.scan_with_defender(file_path)
+            def _apply():
+                entry["defender"] = detail
+                if status == "threat":
+                    entry["status"] = "AMEAÇA"
+                self.refresh()
+            QTimer.singleShot(0, self, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _open_folder(self):
         try:
@@ -356,6 +434,7 @@ class DownloadsManagerDialog(QDialog):
                 entry.get("progress", ""),
                 entry.get("motw", ""),
                 entry.get("sha256", ""),
+                entry.get("defender", "—"),
             )
             for col, text in enumerate(values):
                 self.table.setItem(row, col, QTableWidgetItem(str(text)))
@@ -1431,6 +1510,8 @@ class BrowserWindow(QWidget):
                 entry["status"] = "Concluído"
                 entry["motw"] = result.motw_detail
                 entry["sha256"] = result.sha256[:12] + "…" if result.sha256 else "—"
+                entry["sha256_full"] = result.sha256
+                entry["defender"] = "—"
                 level = "ok" if result.motw_status in ("sanitized", "skipped") else "warn"
                 print(
                     f"[SECURITY] Download concluido: {final_path.name} "

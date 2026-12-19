@@ -11,9 +11,16 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+REPUTATION_SITES: tuple[tuple[str, str], ...] = (
+    ("VirusTotal", "https://www.virustotal.com/gui/file/{sha256}"),
+    ("MalwareBazaar", "https://bazaar.abuse.ch/sample/{sha256}/"),
+    ("Hybrid Analysis", "https://www.hybrid-analysis.com/sample/{sha256}"),
+)
 
 HIGH_RISK_EXTENSIONS = frozenset({
     ".exe", ".msi", ".msix", ".bat", ".cmd", ".ps1", ".psm1",
@@ -230,6 +237,55 @@ class SecurityManager:
         )
 
     # ── Local downloads manager state (in memory only) ────────────────────
+    def reputation_sites(self) -> tuple[tuple[str, str], ...]:
+        return REPUTATION_SITES
+
+    @staticmethod
+    def find_defender_cli() -> Path | None:
+        if os.name != "nt":
+            return None
+        candidates: list[Path] = []
+        pf = os.environ.get("ProgramFiles")
+        if pf:
+            candidates.append(Path(pf) / "Windows Defender" / "MpCmdRun.exe")
+        pd = os.environ.get("ProgramData")
+        if pd:
+            plat_dir = Path(pd) / "Microsoft" / "Windows Defender" / "Platform"
+            if plat_dir.is_dir():
+                for child in sorted(plat_dir.iterdir(), reverse=True):
+                    exe = child / "MpCmdRun.exe"
+                    if exe.is_file():
+                        candidates.append(exe)
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+
+    def scan_with_defender(self, path: str | Path, timeout: int = 120) -> tuple[str, str]:
+        """Run Windows Defender CLI scan locally (read-only, no auto-deletion)."""
+        target = Path(path)
+        if not target.is_file():
+            return ("error", "Arquivo ausente")
+        cli = self.find_defender_cli()
+        if cli is None:
+            return ("unavailable", "MpCmdRun.exe não encontrado")
+        try:
+            proc = subprocess.run(
+                [str(cli), "-Scan", "-ScanType", "3", "-File", str(target), "-DisableRemediation"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if proc.returncode == 0:
+                return ("clean", "Sem ameaças")
+            if proc.returncode == 2:
+                return ("threat", "AMEAÇA detectada")
+            return ("error", f"Código {proc.returncode}")
+        except subprocess.TimeoutExpired:
+            return ("error", "Tempo esgotado")
+        except OSError as exc:
+            return ("error", f"Erro ({exc.strerror or type(exc).__name__})")
+
     def register_download(self, entry: dict[str, Any]) -> dict[str, Any]:
         self.downloads.append(entry)
         return entry
