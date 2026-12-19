@@ -23,7 +23,7 @@ from PySide6.QtCore import (
     QRect, QRectF, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QKeySequence, QLinearGradient, QPainter, QShortcut,
+    QColor, QFont, QIcon, QKeySequence, QLinearGradient, QPainter, QShortcut,
     QPainterPath, QPalette, QPen
 )
 from PySide6.QtNetwork import QNetworkCookie
@@ -33,7 +33,7 @@ from PySide6.QtWebEngineCore import (
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
     QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
-    QVBoxLayout, QWidget
+    QMessageBox, QVBoxLayout, QWidget
 )
 
 
@@ -329,6 +329,7 @@ class BrowserWindow(QWidget):
             ("JavascriptCanPaste", False),
             ("ScreenCaptureEnabled", False),
             ("ReadingFromCanvasEnabled", False),
+            ("WebGLEnabled", False),
             ("NavigateOnDropEnabled", False),
             ("AllowRunningInsecureContent", False),
             ("LocalContentCanAccessFileUrls", False),
@@ -481,6 +482,8 @@ class BrowserWindow(QWidget):
         pl_layout.addSpacing(12)
 
         # ── System controls ───────────────────────────────────────────────
+        self._webgl_enabled = False
+        self.webgl_button = self.add_button(pl_layout, "◰  WebGL: BLOQUEADO", self.toggle_webgl)
         self.add_button(pl_layout, "⤢  Maximizar / restaurar", self.toggle_maximized)
         self.add_button(pl_layout, "Fechar programa", self.close, danger=True)
 
@@ -1011,6 +1014,42 @@ class BrowserWindow(QWidget):
         except Exception:
             pass
         print(f"[SECURITY] Download bloqueado: {name or '(sem nome)'} de {host or '(origem desconhecida)'}")
+
+    def toggle_webgl(self):
+        """Exige confirmação explícita antes de ativar WebGL; recusa/desativa imediatamente."""
+        attr = getattr(QWebEngineSettings.WebAttribute, "WebGLEnabled", None)
+        if attr is None:
+            print("[SECURITY] WebGLEnabled nao disponivel nesta versao do QtWebEngine.")
+            return
+        if self._webgl_enabled:
+            self._webgl_enabled = False
+            self.page.settings().setAttribute(attr, False)
+            self.webgl_button.setText("◰  WebGL: BLOQUEADO")
+            print("[SECURITY] WebGL desativado pelo usuario.")
+            return
+
+        host = self.view.url().host() or "este site"
+        choice = QMessageBox.question(
+            self,
+            "Permissão de WebGL",
+            (
+                f"Ativar WebGL (renderização de GPU) para {host} nesta sessão?\n\n"
+                "Isso permite gráficos 3D/mapas, mas aumenta a exposição a fingerprinting pela placa de vídeo."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if choice == QMessageBox.StandardButton.Yes:
+            self._webgl_enabled = True
+            self.page.settings().setAttribute(attr, True)
+            self.webgl_button.setText("◰  WebGL: ATIVO (desativar)")
+            print(f"[SECURITY] WebGL ativado explicitamente pelo usuario em {host}.")
+            self.view.reload()
+        else:
+            self._webgl_enabled = False
+            self.page.settings().setAttribute(attr, False)
+            self.webgl_button.setText("◰  WebGL: BLOQUEADO")
+            print(f"[SECURITY] WebGL recusado pelo usuario em {host}.")
 
     def _certificate_error(self, error):
         """Reject any certificate error; never bypass, and show a visible warning."""
