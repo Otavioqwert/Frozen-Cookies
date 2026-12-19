@@ -297,15 +297,21 @@ class DownloadDot(QWidget):
 class DownloadsManagerDialog(QDialog):
     """Pure native Qt downloads manager (no CSS, no HTML, no browser page)."""
 
-    def __init__(self, security_manager, parent=None):
+    def __init__(self, security_manager, parent=None, on_open_url=None):
         super().__init__(parent)
         self.security = security_manager
+        self._on_open_url = on_open_url
         self.setWindowTitle("Frozen Cookies — Downloads (Local)")
-        self.resize(860, 340)
+        self.resize(880, 360)
 
         layout = QVBoxLayout(self)
         self.info_label = QLabel("")
         layout.addWidget(self.info_label)
+
+        self.guide_label = QLabel("")
+        self.guide_label.setWordWrap(True)
+        self.guide_label.hide()
+        layout.addWidget(self.guide_label)
 
         self.table = QTableWidget(0, 6, self)
         self.table.setHorizontalHeaderLabels(
@@ -321,21 +327,21 @@ class DownloadsManagerDialog(QDialog):
         layout.addWidget(self.table)
 
         btn_row = QHBoxLayout()
-        copy_sha_btn = QPushButton("Copiar SHA-256", self)
-        copy_sha_btn.clicked.connect(self._copy_sha256)
-        sites_btn = QPushButton("Sites de consulta…", self)
-        sites_btn.clicked.connect(self._show_reputation_sites)
-        defender_btn = QPushButton("Verificar (Defender)", self)
-        defender_btn.clicked.connect(self._scan_defender)
+        self.copy_sha_btn = QPushButton("Copiar SHA-256", self)
+        self.copy_sha_btn.clicked.connect(self._copy_sha256)
+        self.sites_btn = QPushButton("Sites de consulta…", self)
+        self.sites_btn.clicked.connect(self._show_reputation_sites)
+        self.defender_btn = QPushButton("Verificar (Defender)", self)
+        self.defender_btn.clicked.connect(self._scan_defender)
         open_btn = QPushButton("Abrir pasta", self)
         open_btn.clicked.connect(self._open_folder)
         clear_btn = QPushButton("Limpar concluídos", self)
         clear_btn.clicked.connect(self._clear_finished)
         close_btn = QPushButton("Fechar", self)
         close_btn.clicked.connect(self.close)
-        btn_row.addWidget(copy_sha_btn)
-        btn_row.addWidget(sites_btn)
-        btn_row.addWidget(defender_btn)
+        btn_row.addWidget(self.copy_sha_btn)
+        btn_row.addWidget(self.sites_btn)
+        btn_row.addWidget(self.defender_btn)
         btn_row.addWidget(open_btn)
         btn_row.addWidget(clear_btn)
         btn_row.addStretch(1)
@@ -372,14 +378,48 @@ class DownloadsManagerDialog(QDialog):
             return
         full_hash = entry["sha256_full"]
         QApplication.clipboard().setText(full_hash)
-        lines = [
-            f"SHA-256 copiado: {full_hash[:16]}…",
-            "Nada é enviado automaticamente. Escolha manualmente onde consultar o hash:",
-            "",
-        ]
+
+        picker = QDialog(self)
+        picker.setWindowTitle("Consultar SHA-256 em site externo")
+        picker.resize(540, 240)
+        p_layout = QVBoxLayout(picker)
+        p_layout.addWidget(
+            QLabel(
+                f"SHA-256 copiado: {full_hash[:24]}…\n"
+                "Escolha um site abaixo. Cada link pede confirmação antes de abrir:"
+            )
+        )
+
+        def _confirm_and_open(site_label: str, url: str):
+            confirm = QMessageBox(picker)
+            confirm.setWindowTitle("Confirmar redirecionamento")
+            confirm.setText(f"Tem certeza que quer acessar esse link?\n\n{site_label}\n{url}")
+            confirm.setIcon(QMessageBox.Icon.Warning)
+            confirm.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            confirm.setDefaultButton(QMessageBox.StandardButton.No)
+            confirm.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            if confirm.exec() != QMessageBox.StandardButton.Yes:
+                return
+            picker.accept()
+            if self._on_open_url is not None:
+                self._on_open_url(url)
+            else:
+                QDesktopServices.openUrl(QUrl(url))
+
         for label, tmpl in self.security.reputation_sites():
-            lines.append(f"• {label}: {tmpl.format(sha256=full_hash)}")
-        QMessageBox.information(self, "Consulta manual por SHA-256", "\n".join(lines))
+            url = tmpl.format(sha256=full_hash)
+            btn = QPushButton(f"Abrir {label} (por hash)", picker)
+            btn.setToolTip(url)
+            btn.clicked.connect(lambda checked=False, lbl=label, u=url: _confirm_and_open(lbl, u))
+            p_layout.addWidget(btn)
+
+        cancel_row = QHBoxLayout()
+        cancel_row.addStretch(1)
+        close_picker = QPushButton("Fechar", picker)
+        close_picker.clicked.connect(picker.reject)
+        cancel_row.addWidget(close_picker)
+        p_layout.addLayout(cancel_row)
+        picker.exec()
 
     def _scan_defender(self):
         entry = self._selected_entry()
@@ -419,13 +459,23 @@ class DownloadsManagerDialog(QDialog):
         self.security.clear_finished_downloads()
         self.refresh()
 
-    def refresh(self):
+    def refresh(self, select_latest: bool = False, guided: bool = False):
         items = list(reversed(self.security.downloads))
         self.info_label.setText(
             f"Pasta inicial: {self.security.download_dir}   |   "
             f"Aviso de tamanho: >= {self.security.warn_size_mb} MB   |   "
             f"Registros desta rodada: {len(items)} (não salvo em disco)"
         )
+        if guided and items:
+            self.guide_label.setText(
+                f"Arquivo selecionado: {items[0].get('name', '')} — escolha uma ação abaixo: "
+                "1) Copiar SHA-256  ·  2) Sites de consulta… (pede confirmação antes de abrir)  ·  "
+                "3) Verificar (Defender)"
+            )
+            self.guide_label.show()
+        elif not items:
+            self.guide_label.hide()
+        current_row = self.table.currentRow()
         self.table.setRowCount(len(items))
         for row, entry in enumerate(items):
             values = (
@@ -438,6 +488,10 @@ class DownloadsManagerDialog(QDialog):
             )
             for col, text in enumerate(values):
                 self.table.setItem(row, col, QTableWidgetItem(str(text)))
+        if items and (select_latest or current_row < 0 or current_row >= len(items)):
+            self.table.selectRow(0)
+        if guided and items:
+            self.copy_sha_btn.setFocus()
 
 
 class ResizeEdge(QWidget):
@@ -736,7 +790,7 @@ class BrowserWindow(QWidget):
 
         self.grip = ResizeGrip(self)
         self.download_dot = DownloadDot(self)
-        self.download_dot.clicked.connect(self.open_downloads_manager)
+        self.download_dot.clicked.connect(lambda: self.open_downloads_manager(guided=True))
         T, B, L, R = (Qt.Edge.TopEdge, Qt.Edge.BottomEdge,
                       Qt.Edge.LeftEdge, Qt.Edge.RightEdge)
         self.resize_edges = [
@@ -1328,14 +1382,33 @@ class BrowserWindow(QWidget):
             host=host,
         )
 
+    def _start_download_dot_linger(self, duration_ms: int = 20000):
+        timer = getattr(self, "_dl_dot_linger_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._update_download_dot)
+            self._dl_dot_linger_timer = timer
+        timer.start(duration_ms)
+
     def _update_download_dot(self):
         active = self.security.active_download_count()
+        linger = getattr(self, "_dl_dot_linger_timer", None)
+        linger_active = bool(linger is not None and linger.isActive())
         if hasattr(self, "downloads_button"):
             self.downloads_button.setText(f"⤓  Downloads ({active} ativos)" if active else "⤓  Downloads")
             self.downloads_button.update()
         if hasattr(self, "download_dot"):
-            should_show = (active > 0) and self.security.show_download_dot
+            should_show = (active > 0 or linger_active) and self.security.show_download_dot
             if should_show:
+                if active > 0:
+                    self.download_dot.setToolTip(
+                        "Download em andamento · Clique para abrir o gerenciador local"
+                    )
+                else:
+                    self.download_dot.setToolTip(
+                        "Download concluído · Clique para verificar o arquivo (SHA-256 / sites / Defender)"
+                    )
                 self.download_dot.show()
                 self.download_dot.raise_()
             else:
@@ -1383,12 +1456,16 @@ class BrowserWindow(QWidget):
             self.dl_limit_button.update()
             self.show_toast(f"Aviso de download grande ajustado para {mb} MB.", level="info", force=True)
 
-    def open_downloads_manager(self):
+    def open_downloads_manager(self, guided: bool = False):
         dlg = getattr(self, "_downloads_dialog", None)
         if dlg is None:
-            dlg = DownloadsManagerDialog(self.security, self)
+            dlg = DownloadsManagerDialog(
+                self.security,
+                self,
+                on_open_url=lambda u: self.view.setUrl(QUrl(u)),
+            )
             self._downloads_dialog = dlg
-        dlg.refresh()
+        dlg.refresh(select_latest=guided, guided=guided)
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -1517,8 +1594,9 @@ class BrowserWindow(QWidget):
                     f"[SECURITY] Download concluido: {final_path.name} "
                     f"motw={result.motw_status} sha256={result.sha256[:16]}"
                 )
+                self._start_download_dot_linger()
                 self.show_toast(
-                    f"Concluído: {final_path.name} · {result.motw_detail}",
+                    f"Concluído: {final_path.name} · {result.motw_detail} · Quer verificar? Clique na bolinha azul.",
                     level=level,
                     force=True,
                     host=target_host,
