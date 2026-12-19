@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -638,8 +639,11 @@ class SecureWebPage(QWebEnginePage):
         super().javaScriptConsoleMessage(level, message, line_number, source_id)
 
 class BrowserWindow(QWidget):
+    _external_player_resolved = Signal(str, list, str)
+
     def __init__(self, url="https://duckduckgo.com", manager=None):
         super().__init__()
+        self._external_player_resolved.connect(self._on_external_player_resolved)
         self.manager = manager
         self.mode = "interaction_only"
         self.interacted = set()
@@ -1211,6 +1215,100 @@ class BrowserWindow(QWidget):
             duration_ms=8000,
         )
 
+    @staticmethod
+    def _is_direct_media_url(url: str) -> bool:
+        path = urlsplit(url).path.lower()
+        return path.endswith((
+            ".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov",
+            ".avi", ".flv", ".ts", ".mp3", ".m4a", ".ogg", ".wav", ".flac",
+        ))
+
+    @staticmethod
+    def _resolve_stream_with_ytdlp(url: str) -> tuple[list[str], str]:
+        """Extrai URL(s) diretas de vídeo/áudio via yt_dlp (API Python ou CLI)."""
+        fmt = "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
+        try:
+            import yt_dlp  # type: ignore
+
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "skip_download": True,
+                "format": fmt,
+                "socket_timeout": 15,
+            }
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if isinstance(info, dict):
+                if info.get("entries"):
+                    first = next((e for e in info["entries"] if e), None)
+                    if isinstance(first, dict):
+                        info = first
+                req = info.get("requested_formats")
+                if isinstance(req, list) and req:
+                    urls = [str(f["url"]) for f in req if isinstance(f, dict) and f.get("url")]
+                    if urls:
+                        return urls[:2], ""
+                direct = info.get("url")
+                if direct:
+                    return [str(direct)], ""
+            return [], "yt-dlp não encontrou stream compatível."
+        except ImportError:
+            pass
+        except Exception as exc:
+            return [], str(exc).splitlines()[0][:140]
+
+        ytdlp_bin = shutil.which("yt-dlp")
+        cmd = [ytdlp_bin, "-g", "--no-playlist", "-f", fmt, url] if ytdlp_bin else [
+            sys.executable, "-m", "yt_dlp", "-g", "--no-playlist", "-f", fmt, url
+        ]
+        if not ytdlp_bin and importlib.util.find_spec("yt_dlp") is None:
+            return [], "yt-dlp não encontrado (instale com pip install yt-dlp)."
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                creationflags=creationflags,
+            )
+            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip().startswith(("http://", "https://"))]
+            if lines:
+                return lines[:2], ""
+            err = (proc.stderr or "").strip().splitlines()
+            return [], (err[-1][:140] if err else "yt-dlp não retornou URL de stream.")
+        except Exception as exc:
+            return [], str(exc)[:140]
+
+    def _launch_player_urls(self, player: str, urls: list[str]):
+        name = Path(player).stem
+        args = [player, urls[0]]
+        if len(urls) >= 2:
+            if name.lower() == "vlc":
+                args.append(f"--input-slave={urls[1]}")
+            elif name.lower() == "mpv":
+                args.append(f"--audio-file={urls[1]}")
+        try:
+            subprocess.Popen(args, cwd=str(BASE))
+            self.show_toast(f"Abrindo no {name}…", level="ok", force=True)
+        except Exception as exc:
+            self.show_toast(f"Falha ao abrir player: {exc}", level="danger", force=True)
+
+    def _on_external_player_resolved(self, player: str, urls: list, err: str):
+        if urls:
+            self._launch_player_urls(player, urls)
+        else:
+            self.show_toast(
+                f"Falha ao extrair vídeo: {err or 'formato não suportado'}",
+                level="warn",
+                force=True,
+                duration_ms=7000,
+            )
+
     def _open_in_external_player(self, url: str | None = None):
         target = (url or self.view.url().toString() or "").strip()
         if not target.startswith(("http://", "https://")):
@@ -1224,12 +1322,16 @@ class BrowserWindow(QWidget):
                 force=True,
             )
             return
-        try:
-            subprocess.Popen([player, target], cwd=str(BASE))
-            name = Path(player).stem
-            self.show_toast(f"Abrindo no {name}…", level="ok", force=True)
-        except Exception as exc:
-            self.show_toast(f"Falha ao abrir player: {exc}", level="danger", force=True)
+        if self._is_direct_media_url(target):
+            self._launch_player_urls(player, [target])
+            return
+        self.show_toast("Extraindo stream com yt-dlp…", level="info", force=True, duration_ms=10000)
+
+        def _worker():
+            urls, err = self._resolve_stream_with_ytdlp(target)
+            self._external_player_resolved.emit(player, urls, err)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _replay_host_toast(self):
         """Re-show the last security notice for the current site when clicking the HTTP(S) pill."""
