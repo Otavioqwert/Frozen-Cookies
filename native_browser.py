@@ -39,13 +39,14 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame,
+    QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
     QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from security_manager import SecurityManager, format_bytes, is_media_stream_url
+from stream_proxy import LocalStreamProxy, validate_public_http_url
 
 
 BASE = Path(__file__).resolve().parent
@@ -686,11 +687,9 @@ class SecureWebPage(QWebEnginePage):
         super().javaScriptConsoleMessage(level, message, line_number, source_id)
 
 class BrowserWindow(QWidget):
-    _external_player_resolved = Signal(str, list, str)
-
     def __init__(self, url="https://duckduckgo.com", manager=None):
         super().__init__()
-        self._external_player_resolved.connect(self._on_external_player_resolved)
+        self.stream_proxy = LocalStreamProxy()
         self.manager = manager
         self.mode = "interaction_only"
         self.interacted = set()
@@ -1268,140 +1267,17 @@ class BrowserWindow(QWidget):
             duration_ms=8000,
         )
 
-    @staticmethod
-    def _is_direct_media_url(url: str) -> bool:
-        path = urlsplit(url).path.lower()
-        return path.endswith((
-            ".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov",
-            ".avi", ".flv", ".ts", ".mp3", ".m4a", ".ogg", ".wav", ".flac",
-        ))
-
-    @staticmethod
-    def _normalize_video_url(url: str, fallback_url: str = "") -> str:
-        """Converte embeds YouTube/Blogger em watch?v= quando há ID, ou usa a URL da página."""
-        from urllib.parse import parse_qs
-
-        parts = urlsplit(url)
-        host = parts.netloc.lower()
-        path = parts.path.strip("/")
-        if host.endswith(("youtube.googleapis.com", "youtube.com", "youtube-nocookie.com")):
-            if path == "embed" or path.startswith("embed/"):
-                vid = path[len("embed/"):].split("/", 1)[0].strip() if path.startswith("embed/") else ""
-                if vid:
-                    return f"https://www.youtube.com/watch?v={vid}"
-                qs = parse_qs(parts.query)
-                for key in ("v", "video_id", "docid"):
-                    vals = qs.get(key)
-                    if vals and vals[0].strip():
-                        return f"https://www.youtube.com/watch?v={vals[0].strip()}"
-                if fallback_url.startswith(("http://", "https://")):
-                    return fallback_url
-        return url
-
-    @staticmethod
-    def _clean_ytdlp_error(raw: str) -> str:
-        import re
-
-        text = re.sub(r"\x1b\[[0-9;]*m", "", raw or "").strip()
-        text = text.splitlines()[0] if text else ""
-        text = re.split(r";\s*please report this issue", text, maxsplit=1, flags=re.IGNORECASE)[0].strip()
-        # Shorten huge Blogger/base64 IDs so the actual error reason fits in the toast.
-        text = re.sub(r"[A-Za-z0-9_-]{32,}", lambda m: m.group(0)[:10] + "…" + m.group(0)[-4:], text)
-        return text[:180] or "yt-dlp não retornou URL de stream."
-
-    @staticmethod
-    def _resolve_stream_with_ytdlp(url: str, fallback_url: str = "") -> tuple[list[str], str]:
-        """Extrai URL(s) diretas de vídeo/áudio via yt_dlp (API Python ou CLI)."""
-        url = BrowserWindow._normalize_video_url(url, fallback_url)
-        fmt = "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
-        try:
-            import yt_dlp  # type: ignore
-
-            opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "skip_download": True,
-                "no_color": True,
-                "format": fmt,
-                "socket_timeout": 15,
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-            if isinstance(info, dict):
-                if info.get("entries"):
-                    first = next((e for e in info["entries"] if e), None)
-                    if isinstance(first, dict):
-                        info = first
-                req = info.get("requested_formats")
-                if isinstance(req, list) and req:
-                    urls = [str(f["url"]) for f in req if isinstance(f, dict) and f.get("url")]
-                    if urls:
-                        return urls[:2], ""
-                direct = info.get("url")
-                if direct:
-                    return [str(direct)], ""
-            return [], "yt-dlp não encontrou stream compatível."
-        except ImportError:
-            pass
-        except Exception as exc:
-            return [], BrowserWindow._clean_ytdlp_error(str(exc))
-
-        ytdlp_bin = shutil.which("yt-dlp")
-        cmd = [ytdlp_bin, "-g", "--no-playlist", "--no-color", "-f", fmt, url] if ytdlp_bin else [
-            sys.executable, "-m", "yt_dlp", "-g", "--no-playlist", "--no-color", "-f", fmt, url
-        ]
-        if not ytdlp_bin and importlib.util.find_spec("yt_dlp") is None:
-            return [], "yt-dlp não encontrado (instale com pip install yt-dlp)."
-        try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                creationflags=creationflags,
-            )
-            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip().startswith(("http://", "https://"))]
-            if lines:
-                return lines[:2], ""
-            err = (proc.stderr or "").strip().splitlines()
-            return [], BrowserWindow._clean_ytdlp_error(err[-1] if err else "")
-        except Exception as exc:
-            return [], BrowserWindow._clean_ytdlp_error(str(exc))
-
-    def _launch_player_urls(self, player: str, urls: list[str]):
+    def _launch_vlc(self, target_url: str, player: str, label: str = ""):
         name = Path(player).stem
-        args = [player, urls[0]]
-        if len(urls) >= 2:
-            if name.lower() == "vlc":
-                args.append(f"--input-slave={urls[1]}")
-            elif name.lower() == "mpv":
-                args.append(f"--audio-file={urls[1]}")
         try:
-            subprocess.Popen(args, cwd=str(BASE))
-            self.show_toast(f"Abrindo no {name}…", level="ok", force=True)
+            subprocess.Popen([player, target_url], cwd=str(BASE))
+            suffix = f" ({label})" if label else ""
+            self.show_toast(f"Abrindo no {name}{suffix}…", level="ok", force=True)
         except Exception as exc:
-            self.show_toast(f"Falha ao abrir player: {exc}", level="danger", force=True)
-
-    def _on_external_player_resolved(self, player: str, urls: list, err: str):
-        if urls:
-            self._launch_player_urls(player, urls)
-        else:
-            self.show_toast(
-                f"Falha ao extrair vídeo: {err or 'formato não suportado'}",
-                level="warn",
-                force=True,
-                duration_ms=7000,
-            )
+            self.show_toast(f"Falha ao abrir {name}: {exc}", level="danger", force=True)
 
     def _open_in_external_player(self, url: str | None = None):
-        target = (url or self.view.url().toString() or "").strip()
-        if not target.startswith(("http://", "https://")):
-            self.show_toast("URL inválida para abrir no player externo.", level="warn", force=True)
-            return
+        """Abre diálogo manual para enviar stream direto ou via proxy local seguro ao VLC."""
         player = find_external_player()
         if not player:
             self.show_toast(
@@ -1410,22 +1286,81 @@ class BrowserWindow(QWidget):
                 force=True,
             )
             return
-        if self._is_direct_media_url(target):
-            self._launch_player_urls(player, [target])
-            return
-        # Prefer a real stream URL captured directly from Chromium requests (bypasses broken yt-dlp extractors).
+
         captured = self.security.get_latest_media_url() if hasattr(self, "security") else None
-        if captured:
-            self._launch_player_urls(player, [captured])
-            return
         page_url = (self.view.url().toString() or "").strip()
-        self.show_toast("Extraindo stream com yt-dlp…", level="info", force=True, duration_ms=10000)
+        initial_url = (captured or url or page_url or "").strip()
+        parsed_page = urlsplit(page_url)
+        default_referer = (
+            f"{parsed_page.scheme}://{parsed_page.netloc}/"
+            if parsed_page.scheme in ("http", "https") and parsed_page.netloc
+            else ""
+        )
 
-        def _worker():
-            urls, err = self._resolve_stream_with_ytdlp(target, page_url)
-            self._external_player_resolved.emit(player, urls, err)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Extrator manual → VLC (proxy local)")
+        dlg.setMinimumWidth(520)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        info = QLabel(
+            "Cole a URL direta do stream (.mp4, .m3u8, videoplayback). "
+            "Se o navegador capturou uma mídia recente, ela já vem preenchida."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        layout.addWidget(QLabel("URL do stream (http/https):"))
+        url_edit = QLineEdit(initial_url)
+        layout.addWidget(url_edit)
+
+        layout.addWidget(QLabel("Referer opcional:"))
+        ref_edit = QLineEdit(default_referer)
+        layout.addWidget(ref_edit)
+
+        layout.addWidget(QLabel("Proxy HTTP upstream opcional (vazio = direto):"))
+        proxy_edit = QLineEdit("")
+        proxy_edit.setPlaceholderText("ex.: host:porta")
+        layout.addWidget(proxy_edit)
+
+        use_local_proxy = QCheckBox("Usar servidor proxy local seguro (loopback + token)")
+        use_local_proxy.setChecked(True)
+        layout.addWidget(use_local_proxy)
+
+        status_lbl = QLabel("")
+        status_lbl.setWordWrap(True)
+        layout.addWidget(status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        cancel_btn = QPushButton("Cancelar")
+        cancel_btn.clicked.connect(dlg.reject)
+        open_btn = QPushButton(f"Abrir no {Path(player).stem}")
+        open_btn.setDefault(True)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(open_btn)
+        layout.addLayout(btn_row)
+
+        def _submit():
+            raw_url = url_edit.text().strip()
+            referer = ref_edit.text().strip()
+            up_proxy = proxy_edit.text().strip()
+            try:
+                safe_url = validate_public_http_url(raw_url)
+                if use_local_proxy.isChecked():
+                    local_url = self.stream_proxy.register(safe_url, referer=referer, proxy_url=up_proxy)
+                    self._launch_vlc(local_url, player, "proxy local")
+                else:
+                    self._launch_vlc(safe_url, player, "direto")
+                dlg.accept()
+            except ValueError as exc:
+                status_lbl.setText(f"Bloqueado: {exc}")
+            except Exception as exc:
+                status_lbl.setText(f"Erro: {exc}")
+
+        open_btn.clicked.connect(_submit)
+        dlg.exec()
 
     def _replay_host_toast(self):
         """Re-show the last security notice for the current site when clicking the HTTP(S) pill."""
@@ -2315,6 +2250,8 @@ class BrowserWindow(QWidget):
         self.cookies.pop(self.cookie_key(cookie), None)
 
     def closeEvent(self, event):
+        if hasattr(self, "stream_proxy"):
+            self.stream_proxy.stop()
         QApplication.instance().removeEventFilter(self)
         self._stop_identity_anim()
         self._stop_sandwich_anim()

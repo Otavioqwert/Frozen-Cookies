@@ -34,11 +34,12 @@ REQUIRED_MODULES = (
     "key_manager.py",
     "cookie_manager.py",
     "security_manager.py",
+    "stream_proxy.py",
     "native_browser.py",
     "migrate_to_user_data.py",
     "build_windows.py",
 )
-REQUIRED_DEPS = ("cryptography", "PySide6", "PyInstaller", "yt_dlp")
+REQUIRED_DEPS = ("cryptography", "PySide6", "PyInstaller")
 EXE_PATH = ROOT / "dist" / "FrozenCookies" / "FrozenCookies.exe"
 CODECS_CONFIG_PATH = ROOT / "launcher_codecs.json"
 
@@ -154,7 +155,7 @@ def run_integrity_checks() -> dict:
             "key": "deps",
             "title": "Dependências Python",
             "status": "ok",
-            "detail": "cryptography, PySide6, PyInstaller e yt-dlp disponíveis",
+            "detail": "cryptography, PySide6 e PyInstaller disponíveis",
         })
     else:
         items.append({
@@ -278,13 +279,6 @@ def detect_media_tools(extra_player: str = "") -> dict[str, str | None]:
         if not found and extra and extra.is_file() and extra.stem.lower() == name:
             found = str(extra)
         result[name] = found
-    ytdlp_bin = shutil.which("yt-dlp")
-    if ytdlp_bin:
-        result["yt-dlp"] = ytdlp_bin
-    elif importlib.util.find_spec("yt_dlp"):
-        result["yt-dlp"] = "módulo Python (yt_dlp)"
-    else:
-        result["yt-dlp"] = None
     return result
 
 
@@ -719,7 +713,7 @@ class FrozenLauncher(tk.Tk):
         row.pack(fill="x", padx=32, pady=(0, 14))
 
         for label, cmd in (
-            ("Instalar dependências", [sys.executable, "-m", "pip", "install", "cryptography", "PySide6", "PyInstaller", "yt-dlp"]),
+            ("Instalar dependências", [sys.executable, "-m", "pip", "install", "cryptography", "PySide6", "PyInstaller"]),
             ("Compilar executável", [sys.executable, str(ROOT / "build_windows.py")]),
             ("Rodar selftest", [sys.executable, str(ROOT / "core.py"), "--selftest"]),
         ):
