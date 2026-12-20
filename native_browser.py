@@ -821,8 +821,17 @@ class BrowserWindow(QWidget):
         self._current_host = ""
         self._webgl_allowed_hosts = set()  # in-memory only; auto-reset per domain
 
+        self._is_loading = False
+        self._load_progress = 0
+        self._load_pulse_on = True
+        self._load_pulse_timer = QTimer(self)
+        self._load_pulse_timer.setInterval(420)
+        self._load_pulse_timer.timeout.connect(self._tick_load_pulse)
+
         self.view.urlChanged.connect(self.url_changed)
-        self.view.loadFinished.connect(lambda ok: None)  # no periodic refresh
+        self.view.loadStarted.connect(self._on_load_started)
+        self.view.loadProgress.connect(self._on_load_progress)
+        self.view.loadFinished.connect(self._on_load_finished)
 
         # Dynamic cookie capture: track every cookie as it arrives/leaves.
         store = self.profile.cookieStore()
@@ -2182,7 +2191,27 @@ class BrowserWindow(QWidget):
             self._current_host = norm_host
         scheme = url.scheme().lower()
         self.site_host_label.setText(host or "Nova guia")
-        # Atualizar indicador de segurança (preserva aviso vermelho quando o host teve erro de certificado)
+        if not getattr(self, "_is_loading", False):
+            self._apply_security_indicator(url)
+        # WebGL per-domain (in-memory): auto-reset when switching to a different domain.
+        if host_changed:
+            should_allow = norm_host in self._webgl_allowed_hosts
+            was_enabled = self._webgl_enabled
+            actual = self._apply_webgl_state(should_allow)
+            if was_enabled and not actual:
+                print(f"[SECURITY] WebGL redefinido para BLOQUEADO ao trocar para {norm_host}.")
+                self.show_toast(
+                    f"WebGL bloqueado automaticamente em {norm_host}.",
+                    event_key="webgl_auto_reset",
+                    level="info",
+                    host=norm_host,
+                )
+        self.position_chrome(animate_identity=True)
+
+    def _apply_security_indicator(self, url):
+        """Atualiza o selo HTTP(S) / CERTIFICADO preservando erros TLS."""
+        scheme = url.scheme().lower()
+        norm_host = url.host().lower()
         cert_hosts = getattr(self, "_cert_error_hosts", set())
         if scheme == "https" and norm_host in cert_hosts:
             self.security_indicator.setText("!  CERTIFICADO")
@@ -2204,19 +2233,48 @@ class BrowserWindow(QWidget):
             self.security_indicator.setText(f"●  {label}")
             self.security_indicator.setStyleSheet("color: #C4D0DB; background: transparent;")
             self.site_identity.setToolTip("Esquema de pagina: " + (scheme or "local") + " · Clique para ver último aviso · Ctrl + setas move este indicador")
-        # WebGL per-domain (in-memory): auto-reset when switching to a different domain.
-        if host_changed:
-            should_allow = norm_host in self._webgl_allowed_hosts
-            was_enabled = self._webgl_enabled
-            actual = self._apply_webgl_state(should_allow)
-            if was_enabled and not actual:
-                print(f"[SECURITY] WebGL redefinido para BLOQUEADO ao trocar para {norm_host}.")
-                self.show_toast(
-                    f"WebGL bloqueado automaticamente em {norm_host}.",
-                    event_key="webgl_auto_reset",
-                    level="info",
-                    host=norm_host,
-                )
+
+    def _tick_load_pulse(self):
+        if not getattr(self, "_is_loading", False):
+            self._load_pulse_timer.stop()
+            return
+        url = self.view.url()
+        if url.scheme().lower() == "https" and url.host().lower() in getattr(self, "_cert_error_hosts", set()):
+            self._apply_security_indicator(url)
+            return
+        self._load_pulse_on = not self._load_pulse_on
+        dot = "●" if self._load_pulse_on else "○"
+        color = "#38BDF8" if self._load_pulse_on else "#1E6FA8"
+        pct = self._load_progress
+        label = f"{dot}  {pct}%" if 0 < pct < 100 else f"{dot}  CARREGANDO"
+        self.security_indicator.setText(label)
+        self.security_indicator.setStyleSheet(f"color: {color}; background: transparent;")
+
+    def _on_load_started(self):
+        self._is_loading = True
+        self._load_progress = 0
+        self._load_pulse_on = False
+        self._tick_load_pulse()
+        self._load_pulse_timer.start()
+
+    def _on_load_progress(self, progress: int):
+        if not getattr(self, "_is_loading", False):
+            return
+        self._load_progress = max(0, min(100, int(progress)))
+        url = self.view.url()
+        if url.scheme().lower() == "https" and url.host().lower() in getattr(self, "_cert_error_hosts", set()):
+            return
+        dot = "●" if self._load_pulse_on else "○"
+        color = "#38BDF8" if self._load_pulse_on else "#1E6FA8"
+        label = f"{dot}  {self._load_progress}%" if 0 < self._load_progress < 100 else f"{dot}  CARREGANDO"
+        self.security_indicator.setText(label)
+        self.security_indicator.setStyleSheet(f"color: {color}; background: transparent;")
+
+    def _on_load_finished(self, _ok: bool):
+        self._is_loading = False
+        self._load_progress = 100
+        self._load_pulse_timer.stop()
+        self._apply_security_indicator(self.view.url())
         self.position_chrome(animate_identity=True)
         if not host or host in self.loaded_domains:
             return
