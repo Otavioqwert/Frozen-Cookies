@@ -627,10 +627,12 @@ AD_COSMETIC_CSS_JS = f"""
   const CSS_TEXT = {AD_COSMETIC_CSS!r};
   function apply() {{
     if (document.getElementById(STYLE_ID)) return;
+    const parent = document.head || document.documentElement;
+    if (!parent) return;
     const style = document.createElement("style");
     style.id = STYLE_ID;
     style.textContent = CSS_TEXT;
-    (document.head || document.documentElement).appendChild(style);
+    parent.appendChild(style);
   }}
   apply();
   document.addEventListener("DOMContentLoaded", apply, {{ once: true }});
@@ -2207,6 +2209,21 @@ class BrowserWindow(QWidget):
                     host=norm_host,
                 )
         self.position_chrome(animate_identity=True)
+        if not host or host in self.loaded_domains:
+            return
+        self.loaded_domains.add(host)
+        manager = self.get_manager()
+        if manager is None:
+            return
+        if self.mode == "max_privacy":
+            return
+        for item in manager.carregar_cookie_frio(host) or []:
+            if not isinstance(item, dict) or "raw" not in item:
+                continue
+            for cookie in QNetworkCookie.parseCookies(item["raw"].encode("utf-8")):
+                domain = cookie.domain().lstrip(".")
+                if not domain or host == domain or host.endswith("." + domain):
+                    self.profile.cookieStore().setCookie(cookie, url)
 
     def _apply_security_indicator(self, url):
         """Atualiza o selo HTTP(S) / CERTIFICADO preservando erros TLS."""
@@ -2276,21 +2293,6 @@ class BrowserWindow(QWidget):
         self._load_pulse_timer.stop()
         self._apply_security_indicator(self.view.url())
         self.position_chrome(animate_identity=True)
-        if not host or host in self.loaded_domains:
-            return
-        self.loaded_domains.add(host)
-        manager = self.get_manager()
-        if manager is None:
-            return
-        if self.mode == "max_privacy":
-            return
-        for item in manager.carregar_cookie_frio(host) or []:
-            if not isinstance(item, dict) or "raw" not in item:
-                continue
-            for cookie in QNetworkCookie.parseCookies(item["raw"].encode("utf-8")):
-                domain = cookie.domain().lstrip(".")
-                if not domain or host == domain or host.endswith("." + domain):
-                    self.profile.cookieStore().setCookie(cookie, url)
 
     @staticmethod
     def cookie_key(cookie):
