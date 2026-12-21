@@ -109,4 +109,15 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    if "--debug-log" in sys.argv:
+        import tempfile
+        try:
+            from pathlib import Path as _P
+            from session_log import enable_temp_file_log
+            enable_temp_file_log(_P(tempfile.gettempdir()) / "frozen_cookies_debug.log")
+        except Exception:
+            pass
+    if len(sys.argv) >= 3 and sys.argv[1] == "--wv2":
+        from ephemeral_wv2 import open_ephemeral_window
+        raise SystemExit(open_ephemeral_window(sys.argv[2]))
     raise SystemExit(main())

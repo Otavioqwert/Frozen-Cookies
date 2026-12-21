@@ -72,18 +72,74 @@ def normalize_host(value: str | None) -> str:
     return (value or "").strip().lower().rstrip(".")
 
 
-def is_media_stream_url(url: str | None) -> bool:
-    """Detecta URLs diretas de stream de vídeo (.mp4/.m3u8/googlevideo videoplayback)."""
+_NON_STREAM_EXTS = (
+    ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
+    ".ico", ".woff", ".woff2", ".ttf", ".otf", ".vtt", ".srt", ".ass", ".txt",
+    ".xml", ".html", ".htm", ".ts", ".m4s",
+)
+_MANIFEST_QUERY_HINTS = (
+    "mime=video",
+    "format=m3u8",
+    "format=mpd",
+    "type=m3u8",
+    "type=mpd",
+    "type=video",
+    "ext=m3u8",
+    "ext=mp4",
+)
+_MANIFEST_PATH_HINTS = (
+    "/master",
+    "/playlist",
+    "/manifest",
+    "/hls/",
+    "/dash/",
+    "/get_video",
+)
+_IGNORE_PATH_HINTS = (
+    "/thumb",
+    "/thumbnail",
+    "/poster",
+    "/sprite",
+    "/favicon",
+    "/analytics",
+    "/beacon",
+)
+
+
+def is_embed_player_url(url: str | None) -> bool:
+    """Detecta iframes/páginas HTML de player (não são streams diretos para VLC)."""
     raw = (url or "").strip()
     if not raw.startswith(("http://", "https://")):
         return False
+    low_path = raw.split("?", 1)[0].split("#", 1)[0].lower()
+    return (
+        low_path.endswith(("/embed", "/embed/", "/video.g"))
+        or "/embed/" in low_path
+        or "/episodio/" in low_path
+    )
+
+
+def is_media_stream_url(url: str | None) -> bool:
+    """Detecta streams diretos e manifestos HLS/DASH sem poluir com assets ou segmentos .ts/.m4s."""
+    raw = (url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return False
+    if is_embed_player_url(raw):
+        return False
     low = raw.lower()
-    path = low.split("?", 1)[0].split("#", 1)[0]
+    base, _, query = low.partition("?")
+    path = base.split("#", 1)[0]
+    if path.endswith(_NON_STREAM_EXTS):
+        return False
+    if any(bad in path for bad in _IGNORE_PATH_HINTS):
+        return False
     if path.endswith((".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov", ".flv", ".avi")):
         return True
-    if "googlevideo.com/videoplayback" in low:
+    if "videoplayback" in path:
         return True
-    if "mime=video" in low and "videoplayback" in low:
+    if any(hint in path for hint in _MANIFEST_PATH_HINTS) and not path.endswith(".json"):
+        return True
+    if query and any(hint in query for hint in _MANIFEST_QUERY_HINTS):
         return True
     return False
 
@@ -154,24 +210,69 @@ class SecurityManager:
         self.blocked_requests_count: int = 0
         self.extra_blocked_domains: set[str] = set()
         self.last_media_urls: list[str] = []
+        self.last_media_referers: dict[str, str] = {}
+        self.last_embed_urls: list[str] = []
+        self.last_embed_referers: dict[str, str] = {}
 
     # ── In-memory media stream capture (bypasses broken yt-dlp extractors) ─
-    def record_media_url(self, url: str | None) -> None:
+    def record_media_url(self, url: str | None, referer: str | None = None, force: bool = False) -> None:
         raw = (url or "").strip()
-        if not raw or not is_media_stream_url(raw):
+        if not raw or is_embed_player_url(raw):
+            return
+        if not force and not is_media_stream_url(raw):
             return
         # Deduplicate while keeping newest at the end (max 8 entries in memory).
         if raw in self.last_media_urls:
             self.last_media_urls.remove(raw)
         self.last_media_urls.append(raw)
+        if referer and referer.strip().startswith(("http://", "https://")):
+            self.last_media_referers[raw] = referer.strip()
         if len(self.last_media_urls) > 8:
+            dropped = self.last_media_urls[:-8]
             del self.last_media_urls[:-8]
+            for old in dropped:
+                self.last_media_referers.pop(old, None)
 
     def get_latest_media_url(self) -> str | None:
         return self.last_media_urls[-1] if self.last_media_urls else None
 
+    def get_latest_media_referer(self) -> str | None:
+        latest = self.get_latest_media_url()
+        return self.last_media_referers.get(latest) if latest else None
+
     def clear_media_urls(self) -> None:
         self.last_media_urls.clear()
+        self.last_media_referers.clear()
+
+    def record_embed_url(self, url: str | None, referer: str | None = None) -> None:
+        """Guarda em mem?ria URLs de iframes/embeds para uso opcional no yt-dlp ou abertura direta."""
+        raw = (url or "").strip()
+        if not raw.startswith(("http://", "https://")):
+            return
+        low = raw.split("?", 1)[0].split("#", 1)[0].lower()
+        if low.endswith((".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico")):
+            return
+        # Ignora hosts conhecidos de an?ncio/rastreamento
+        try:
+            host = raw.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+            if self.should_block_host(host):
+                return
+        except Exception:
+            pass
+        if raw in self.last_embed_urls:
+            self.last_embed_urls.remove(raw)
+        self.last_embed_urls.append(raw)
+        if referer and referer.strip().startswith(("http://", "https://")):
+            self.last_embed_referers[raw] = referer.strip()
+        if len(self.last_embed_urls) > 8:
+            dropped = self.last_embed_urls[:-8]
+            del self.last_embed_urls[:-8]
+            for old in dropped:
+                self.last_embed_referers.pop(old, None)
+
+    def clear_embed_urls(self) -> None:
+        self.last_embed_urls.clear()
+        self.last_embed_referers.clear()
 
     # ── Lightweight ad/tracker blocker (in memory + optional blocklist.txt) ─
     def load_extra_blocklist(self, path: str | Path) -> int:

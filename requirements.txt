@@ -1,3 +1,5 @@
 cryptography
 PySide6
 PyInstaller
+yt-dlp
+pywebview

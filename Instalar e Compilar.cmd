@@ -20,9 +20,9 @@ if not defined PYCMD (
     exit /b 1
 )
 
-echo [1/4] Instalando dependencias (cryptography, PySide6, PyInstaller)...
+echo [1/4] Instalando dependencias (requirements.txt)...
 %PYCMD% -m pip install --upgrade pip
-%PYCMD% -m pip install cryptography PySide6 PyInstaller
+%PYCMD% -m pip install -r "%~dp0requirements.txt"
 if errorlevel 1 (
     echo [ERRO] Falha ao instalar dependencias.
     pause

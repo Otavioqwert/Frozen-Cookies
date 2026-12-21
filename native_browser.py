@@ -25,7 +25,7 @@ from urllib.parse import quote, urlsplit
 
 from PySide6.QtCore import (
     QEasingCurve, QEvent, QParallelAnimationGroup, QPoint, QPropertyAnimation,
-    QRect, QRectF, Qt, QTimer, QUrl, Signal,
+    QObject, QRect, QRectF, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QIcon, QKeySequence, QLinearGradient,
@@ -39,13 +39,22 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget,
+    QLineEdit, QMessageBox, QPushButton,
+    QPlainTextEdit, QScrollArea, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from security_manager import SecurityManager, format_bytes, is_media_stream_url
+from security_manager import SecurityManager, format_bytes, is_embed_player_url, is_media_stream_url
+from media_engine import MEDIA_CAPTURE_JS as ENGINE_MEDIA_CAPTURE_JS, find_ytdlp, is_media_mime, resolve_with_ytdlp
+from ephemeral_wv2 import check_environment as check_wv2_env, open_ephemeral_window
+from session_log import (
+    log_event as _fc_log,
+    format_events as _fc_format_events,
+    get_summary as _fc_log_summary,
+    clear_events as _fc_clear_events,
+)
 from stream_proxy import LocalStreamProxy, validate_public_http_url
 
 
@@ -526,7 +535,7 @@ UNSUPPORTED_VIDEO_JS = r"""
   if (window.__fcUnsupportedVideoHook) return;
   window.__fcUnsupportedVideoHook = true;
   const PREFIX = "__FC_VIDEO_UNSUPPORTED__:";
-  const ERROR_RE = /não é suportado|nao e suportado|not supported|formato de v[ií]deo|no video with supported format/i;
+  const ERROR_RE = /não é suportado|nao e suportado|not supported|formato de v[ií]deo|no video with supported format|cannot be played|error code:\s*(?:224003|102630)|224003|102630/i;
 
   function candidateUrl(videoEl) {
     let url = "";
@@ -575,6 +584,75 @@ UNSUPPORTED_VIDEO_JS = r"""
       }
     } catch (_e) {}
   }, true);
+})();
+"""
+
+MEDIA_CAPTURE_JS = r"""
+(() => {
+  if (window.__fcMediaCaptureHook) return;
+  window.__fcMediaCaptureHook = true;
+  const PREFIX = "__FC_MEDIA_FOUND__:";
+  const STREAM_RE = /\.(m3u8|mp4|mpd|webm|mkv|mov)(\?|#|$)|videoplayback|\/(master|playlist|manifest|hls\/|dash\/|get_video)|[?&](mime=video|format=(m3u8|mpd)|type=(m3u8|mpd|video)|ext=(m3u8|mp4))/i;
+  const IGNORE_RE = /\.(js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf|vtt|srt|ass|txt|xml|json|html?|ts|m4s)(\?|#|$)|\/(embed|video\.g|episodio|thumb|thumbnail|poster|sprite|favicon|analytics|beacon)(\/|\?|#|$)/i;
+  const seen = new Map();
+
+  function report(raw) {
+    try {
+      if (!raw || typeof raw !== "string") return;
+      const abs = new URL(raw, window.location.href).href;
+      if (!/^https?:\/\//i.test(abs)) return;
+      if (IGNORE_RE.test(abs.split("?")[0])) return;
+      if (!STREAM_RE.test(abs)) return;
+      const now = Date.now();
+      const prev = seen.get(abs) || 0;
+      if (now - prev < 3000) return;
+      seen.set(abs, now);
+      if (seen.size > 40) seen.clear();
+      console.debug(PREFIX + JSON.stringify({ url: abs, ref: window.location.href }));
+    } catch (_e) {}
+  }
+
+  if (typeof window.fetch === "function") {
+    const origFetch = window.fetch;
+    window.fetch = function(input, init) {
+      try {
+        const u = (typeof input === "string") ? input : (input && input.url ? input.url : "");
+        report(u);
+      } catch (_e) {}
+      return origFetch.apply(this, arguments);
+    };
+  }
+
+  if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+    const origOpen = window.XMLHttpRequest.prototype.open;
+    window.XMLHttpRequest.prototype.open = function(method, url) {
+      try { report(typeof url === "string" ? url : String(url || "")); } catch (_e) {}
+      return origOpen.apply(this, arguments);
+    };
+  }
+
+  function scanVideo(el) {
+    try {
+      if (!el) return;
+      const u = el.currentSrc || el.getAttribute("src") || "";
+      if (u && !/^blob:/i.test(u)) report(u);
+      const src = el.querySelector && el.querySelector("source[src]");
+      if (src) report(src.getAttribute("src") || "");
+    } catch (_e) {}
+  }
+
+  for (const evt of ["play", "loadstart", "click"]) {
+    document.addEventListener(evt, (ev) => {
+      try {
+        const t = ev.target;
+        if (t && t.tagName === "VIDEO") scanVideo(t);
+        else if (t && t.closest) {
+          const v = t.closest("video") || (document.querySelector && document.querySelector("video"));
+          if (v) scanVideo(v);
+        }
+      } catch (_e) {}
+    }, true);
+  }
 })();
 """
 
@@ -641,56 +719,150 @@ AD_COSMETIC_CSS_JS = f"""
 
 
 class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
-    """Bloqueador nativo leve de anúncios/trackers (sub-recursos apenas)."""
+    """Bloqueador nativo leve de anúncios/trackers e captura direta de streams."""
+    media_captured = Signal(str)
 
-    def __init__(self, security: SecurityManager, parent=None):
+    def __init__(self, security: SecurityManager, parent=None, capture_direct: bool = True):
         super().__init__(parent)
         self.security = security
+        self.capture_direct = bool(capture_direct)
 
     def interceptRequest(self, info: QWebEngineUrlRequestInfo):
         req_url = info.requestUrl()
         url_str = req_url.toString()
-        if is_media_stream_url(url_str):
-            self.security.record_media_url(url_str)
+        is_media_type = False
+        is_main_frame = False
+        is_subframe = False
+        try:
+            rtype = info.resourceType()
+            is_media_type = rtype == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMedia
+            is_main_frame = rtype == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame
+            is_subframe = rtype == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeSubFrame
+        except Exception:
+            pass
+        if not is_main_frame and (is_media_stream_url(url_str) or is_media_type):
+            ref_str = ""
+            try:
+                init = info.initiator()
+                if init.isValid() and init.scheme() in ("http", "https") and init.host():
+                    ref_str = f"{init.scheme()}://{init.host()}/"
+            except Exception:
+                ref_str = ""
+            before_count = len(self.security.last_media_urls)
+            before_last = self.security.get_latest_media_url()
+            self.security.record_media_url(url_str, referer=ref_str, force=is_media_type)
+            after_last = self.security.get_latest_media_url()
+            is_new = bool(after_last and (len(self.security.last_media_urls) != before_count or after_last != before_last))
+            if is_new:
+                _fc_log("MEDIA", f"Capturado: {req_url.scheme()}://{req_url.host()}{req_url.path()}", level="OK")
+                self.media_captured.emit(after_last)
+            # Bloqueia apenas reprodu??o direta (<video> ResourceTypeMedia), deixando
+            # fetch/XHR de manifestos HLS/DASH e redirects terminarem naturalmente.
+            if self.capture_direct and is_media_type:
+                _fc_log("MEDIA-BLOCK", f"{req_url.scheme()}://{req_url.host()}{req_url.path()}", level="INFO")
+                info.block(True)
+                return
         if not self.security.adblock_enabled:
             return
-        if info.resourceType() == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame:
+        if is_main_frame:
             return
         host = req_url.host()
         if self.security.should_block_host(host):
+            seen = getattr(self, "_logged_adblock_hosts", None)
+            if seen is None:
+                seen = set()
+                self._logged_adblock_hosts = seen
+            if host not in seen:
+                seen.add(host)
+                _fc_log("ADBLOCK", f"Bloqueado: {host} (pr\u00f3ximos deste host omitidos)", level="INFO")
             info.block(True)
             self.security.record_blocked_request()
+            return
+        if is_subframe and url_str.startswith(("http://", "https://")):
+            ref_str = ""
+            try:
+                init = info.initiator()
+                if init.isValid() and init.scheme() in ("http", "https") and init.host():
+                    ref_str = f"{init.scheme()}://{init.host()}/"
+            except Exception:
+                ref_str = ""
+            if hasattr(self.security, "record_embed_url"):
+                before_e = len(getattr(self.security, "last_embed_urls", ()))
+                self.security.record_embed_url(url_str, referer=ref_str)
+                if len(self.security.last_embed_urls) != before_e:
+                    _fc_log("EMBED", f"Detectado: {req_url.scheme()}://{req_url.host()}{req_url.path()}", level="INFO")
 
 
 class SecureWebPage(QWebEnginePage):
     """Subclasse que bloqueia esquemas nao-HTTP e avisa o usuario."""
     unsupported_video_clicked = Signal(str)
+    media_found_js = Signal(str, str, str)
 
     def acceptNavigationRequest(self, url, navigation_type, is_main_frame):
         scheme = url.scheme().lower()
         if scheme not in ("http", "https"):
             # Avise visualmente via indicador de dominio
-            print(f"[SECURITY] Navegacao bloqueada para esquema: {scheme}")
+            _fc_log("SECURITY", f"Navega\u00e7\u00e3o bloqueada para esquema: {scheme}", level="WARN")
             # Tentar atualizar indicador se existir
             return False
         return super().acceptNavigationRequest(url, navigation_type, is_main_frame)
 
     def createWindow(self, window_type):
-        print("[SECURITY] Janela popup bloqueada automaticamente.")
+        _fc_log("SECURITY", "Janela popup bloqueada automaticamente.", level="INFO")
         return None
 
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
-        prefix = "__FC_VIDEO_UNSUPPORTED__:"
-        if isinstance(message, str) and message.startswith(prefix):
-            target = message[len(prefix):].strip()
-            if target.startswith(("http://", "https://")):
-                self.unsupported_video_clicked.emit(target)
-                return
+        if isinstance(message, str):
+            prefix = "__FC_VIDEO_UNSUPPORTED__:"
+            if message.startswith(prefix):
+                target = message[len(prefix):].strip()
+                if target.startswith(("http://", "https://")):
+                    self.unsupported_video_clicked.emit(target)
+                    return
+            media_prefix = "__FC_MEDIA_FOUND__:"
+            if message.startswith(media_prefix):
+                raw_json = message[len(media_prefix):].strip()
+                try:
+                    data = json.loads(raw_json)
+                    m_url = str(data.get("url", "") or "").strip()
+                    m_ref = str(data.get("ref", "") or "").strip()
+                    m_mime = str(data.get("mime", "") or "").strip()
+                    if m_url.startswith(("http://", "https://")):
+                        self.media_found_js.emit(m_url, m_ref, m_mime)
+                        return
+                except Exception:
+                    return
+        if isinstance(message, str):
+            noise_keys = (
+                ("Permissions policy violation: encrypted-media", "js-policy-encrypted-media"),
+                ("Encrypted Media access has been blocked", "js-eme-blocked"),
+                ("Permissions policy violation: bluetooth", "js-policy-bluetooth"),
+                ("Permissions policy violation: accelerometer", "js-policy-accel"),
+                ("deviceorientation events are blocked", "js-deviceorient"),
+                ("devicemotion events are blocked", "js-devicemotion"),
+                ("Error with Permissions-Policy header: Unrecognized feature", "js-policy-header"),
+                ("Unrecognized feature:", "js-unrec-feature"),
+                ("Mixed Content:", "js-mixed-content"),
+                ("because its MIME type ('image/gif') is not executable", "js-gif-pixel"),
+            )
+            for needle, key in noise_keys:
+                if needle in message:
+                    seen_js = getattr(self, "_logged_js_noise", None)
+                    if seen_js is None:
+                        seen_js = set()
+                        self._logged_js_noise = seen_js
+                    if key in seen_js:
+                        return
+                    seen_js.add(key)
+                    _fc_log("JS-NOISE", f"{needle} (repeti\u00e7\u00f5es omitidas)", level="INFO")
+                    return
         super().javaScriptConsoleMessage(level, message, line_number, source_id)
 
 class BrowserWindow(QWidget):
+    _async_toast_sig = Signal(str, str, bool)
     def __init__(self, url="https://duckduckgo.com", manager=None):
         super().__init__()
+        self._async_toast_sig.connect(self._on_async_toast)
         self.stream_proxy = LocalStreamProxy()
         self.manager = manager
         self.mode = "interaction_only"
@@ -718,6 +890,7 @@ class BrowserWindow(QWidget):
         self.view.setPage(self.page)
         self._install_scrollbar_hiding()
         self.page.unsupported_video_clicked.connect(self._prompt_external_player)
+        self.page.media_found_js.connect(self._on_media_found_js)
 
         # ── Security defaults (fail closed) ───────────────────────────────
         web_settings = self.page.settings()
@@ -968,7 +1141,8 @@ class BrowserWindow(QWidget):
         # ── Downloads (manual validation + MotW sanitization) ─────────────
         self.security = SecurityManager()
         self.security.load_extra_blocklist(BASE / "blocklist.txt")
-        self.adblock_interceptor = AdBlockInterceptor(self.security, self)
+        self.adblock_interceptor = AdBlockInterceptor(self.security, self, capture_direct=True)
+        self.adblock_interceptor.media_captured.connect(self._on_media_captured)
         self.profile.setUrlRequestInterceptor(self.adblock_interceptor)
         self._downloads_dialog = None
         self.add_label(pl_layout, "DOWNLOADS")
@@ -987,8 +1161,14 @@ class BrowserWindow(QWidget):
         # ── System controls ───────────────────────────────────────────────
         self._webgl_enabled = False
         self.webgl_button = self.add_button(pl_layout, "◰  WebGL: BLOQUEADO", self.toggle_webgl)
+        self.session_log_button = self.add_button(
+            pl_layout, "\u2261  Log da sess\u00e3o", self.show_session_log_dialog
+        )
         self.external_player_button = self.add_button(
             pl_layout, "▸  Abrir no player externo", lambda: self._open_in_external_player()
+        )
+        self.capture_direct_button = self.add_button(
+            pl_layout, "▸  Captura direta: ATIVA", self.toggle_capture_direct
         )
         self.adblock_button = self.add_button(
             pl_layout, "⛨  Bloqueador: ATIVO", self.toggle_adblock
@@ -1238,6 +1418,10 @@ class BrowserWindow(QWidget):
         color = colors.get(level, "#F5F8FC")
         self.toast_label.setStyleSheet(f"color: {color}; background: transparent;")
         self.toast_label.setText(message)
+        if level == "danger" and not action_text and hasattr(self, "show_session_log_dialog"):
+            action_text = "Ver log"
+            action_callback = self.show_session_log_dialog
+        _fc_log("TOAST", message, level="ERROR" if level == "danger" else ("WARN" if level == "warn" else "INFO"), echo=False)
         if hasattr(self, "toast_action_btn"):
             if action_text and callable(action_callback):
                 self._toast_action_callback = action_callback
@@ -1265,6 +1449,50 @@ class BrowserWindow(QWidget):
         if callable(cb):
             cb()
 
+    def _on_media_found_js(self, url: str, ref: str, mime: str = ""):
+        target = (url or "").strip()
+        if not target.startswith(("http://", "https://")):
+            return
+        ref_origin = ""
+        if ref and ref.startswith(("http://", "https://")):
+            rp = urlsplit(ref)
+            if rp.scheme in ("http", "https") and rp.netloc:
+                ref_origin = f"{rp.scheme}://{rp.netloc}/"
+        before_count = len(self.security.last_media_urls)
+        before_last = self.security.get_latest_media_url()
+        self.security.record_media_url(target, referer=ref_origin, force=is_media_mime(mime))
+        after_last = self.security.get_latest_media_url()
+        if after_last and (len(self.security.last_media_urls) != before_count or after_last != before_last):
+            tp = urlsplit(after_last)
+            _fc_log("MEDIA-JS", f"Capturado: {tp.scheme}://{tp.netloc}{tp.path}", level="OK")
+            self._on_media_captured(after_last)
+
+    def _on_media_captured(self, url: str):
+        target = (url or "").strip()
+        if not target.startswith(("http://", "https://")):
+            return
+        mode_note = " (reprodução interna bloqueada)" if self.adblock_interceptor.capture_direct else ""
+        self.show_toast(
+            f"Stream capturado{mode_note}. Abrir no VLC?",
+            level="ok",
+            force=True,
+            action_text="Abrir",
+            action_callback=lambda u=target: self._open_in_external_player(u),
+            duration_ms=10000,
+        )
+
+    def toggle_capture_direct(self):
+        new_state = not bool(self.adblock_interceptor.capture_direct)
+        self.adblock_interceptor.capture_direct = new_state
+        label = "ATIVA" if new_state else "INATIVA"
+        self.capture_direct_button.setText(f"▸  Captura direta: {label}")
+        msg = (
+            "Captura direta ATIVA: streams vão para o aviso/VLC sem tocar no app."
+            if new_state
+            else "Captura direta INATIVA: streams podem tocar normalmente no app."
+        )
+        self.show_toast(msg, level="info", force=True)
+
     def _prompt_external_player(self, url: str):
         target = (url or "").strip()
         if not target.startswith(("http://", "https://")):
@@ -1278,14 +1506,181 @@ class BrowserWindow(QWidget):
             duration_ms=8000,
         )
 
-    def _launch_vlc(self, target_url: str, player: str, label: str = ""):
+    def _launch_vlc(self, target_url: str, player: str, label: str = "", referer: str = ""):
         name = Path(player).stem
+        args = [player]
+        if "vlc" in name.lower():
+            args.extend([
+                "--network-caching=3000",
+                "--http-reconnect",
+                "--file-caching=1000",
+            ])
+            if referer:
+                args.append(f"--http-referrer={referer}")
+        args.append(target_url)
         try:
-            subprocess.Popen([player, target_url], cwd=str(BASE))
+            proc = subprocess.Popen(args, cwd=str(BASE))
+            if label == "proxy local" and hasattr(self, "stream_proxy") and hasattr(self.stream_proxy, "watch_process"):
+                self.stream_proxy.watch_process(proc)
             suffix = f" ({label})" if label else ""
             self.show_toast(f"Abrindo no {name}{suffix}…", level="ok", force=True)
         except Exception as exc:
             self.show_toast(f"Falha ao abrir {name}: {exc}", level="danger", force=True)
+
+    def _on_async_toast(self, message: str, level: str, offer_log: bool):
+        if offer_log:
+            self.show_toast(
+                message,
+                level=level,
+                force=True,
+                action_text="Ver log",
+                action_callback=self.show_session_log_dialog,
+                duration_ms=7000,
+            )
+        else:
+            self.show_toast(message, level=level, force=True)
+
+    def show_session_log_dialog(self):
+        """Abre painel ef\u00eamero de diagn\u00f3stico da sess\u00e3o (funciona tamb\u00e9m na build .exe)."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Log da sess\u00e3o (somente RAM)")
+        dlg.resize(780, 480)
+        layout = QVBoxLayout(dlg)
+
+        summary_lbl = QLabel(_fc_log_summary())
+        summary_lbl.setWordWrap(True)
+        layout.addWidget(summary_lbl)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Filtro:"))
+        filter_combo = QComboBox()
+        filter_combo.addItem("Todos", "ALL")
+        filter_combo.addItem("Erros / Avisos", "ERRORS")
+        filter_combo.addItem("M\u00eddia / Embed", "MEDIA")
+        filter_combo.addItem("WV2 / Proxy", "WV2_PROXY")
+        filter_combo.addItem("Seguran\u00e7a / AdBlock", "SEC_AD")
+        filter_row.addWidget(filter_combo)
+        filter_row.addStretch(1)
+        layout.addLayout(filter_row)
+
+        text_box = QPlainTextEdit()
+        text_box.setReadOnly(True)
+        text_box.setStyleSheet("font-family: Consolas, 'Courier New', monospace; font-size: 11px;")
+        layout.addWidget(text_box, 1)
+
+        def _refresh():
+            grp = str(filter_combo.currentData() or "ALL")
+            summary_lbl.setText(_fc_log_summary())
+            text_box.setPlainText(_fc_format_events(grp))
+            sb = text_box.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
+        filter_combo.currentIndexChanged.connect(_refresh)
+
+        btn_row = QHBoxLayout()
+        refresh_btn = QPushButton("Atualizar")
+        refresh_btn.clicked.connect(_refresh)
+        copy_btn = QPushButton("Copiar")
+        def _copy():
+            QApplication.clipboard().setText(text_box.toPlainText())
+            summary_lbl.setText(_fc_log_summary() + "  \u2022  Copiado!")
+        copy_btn.clicked.connect(_copy)
+        export_btn = QPushButton("Exportar .txt")
+        def _export():
+            path, _ = QFileDialog.getSaveFileName(
+                dlg, "Exportar log da sess\u00e3o", str(Path.home() / "frozen_cookies_log.txt"), "Texto (*.txt)"
+            )
+            if path:
+                Path(path).write_text(_fc_log_summary() + "\n\n" + text_box.toPlainText(), encoding="utf-8")
+                summary_lbl.setText(f"Exportado para: {Path(path).name}")
+        export_btn.clicked.connect(_export)
+        clear_btn = QPushButton("Limpar")
+        def _clear():
+            _fc_clear_events()
+            _refresh()
+        clear_btn.clicked.connect(_clear)
+        close_btn = QPushButton("Fechar")
+        close_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(refresh_btn)
+        btn_row.addWidget(copy_btn)
+        btn_row.addWidget(export_btn)
+        btn_row.addWidget(clear_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        _refresh()
+        dlg.exec()
+
+    def _launch_ephemeral_wv2(self, target_url: str, referer: str = "", proxy_url: str = "", use_local_proxy: bool = False) -> tuple[bool, str]:
+        """Abre URL em janela isolada WebView2 (processo separado, pasta temporária descartável)."""
+        target = (target_url or "").strip()
+        if not target.startswith(("http://", "https://")):
+            return (False, "URL inválida para WV2 efêmero (use http:// ou https://).")
+        env_info = check_wv2_env()
+        if not env_info.get("ok"):
+            return (False, str(env_info.get("detail") or "WebView2/pywebview indisponível."))
+        launch_url = target
+        if use_local_proxy and not is_embed_player_url(target) and hasattr(self, "stream_proxy"):
+            try:
+                safe_u = validate_public_http_url(target, resolve_dns=not bool(proxy_url))
+                launch_url = self.stream_proxy.register(safe_u, referer=referer, proxy_url=proxy_url)
+                _fc_log("WV2", f"Usando proxy local com Referer={referer or '(vazio)'}", level="INFO")
+            except Exception as exc:
+                return (False, f"Falha ao preparar proxy local para WV2: {exc}")
+        script = BASE / "ephemeral_wv2.py"
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--wv2", launch_url]
+        elif script.is_file():
+            cmd = [sys.executable, str(script), "--url", launch_url]
+            if referer:
+                cmd.extend(["--referer", referer])
+        else:
+            return (False, "ephemeral_wv2.py não encontrado na pasta do app.")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(BASE),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            def _watch_wv2_logs():
+                saw_ready = False
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        line = (raw_line or "").strip()
+                        if not line:
+                            continue
+                        cat = "WV2-VIDEO" if "[WV2-VIDEO]" in line else "WV2"
+                        clean_line = line.replace("[WV2-VIDEO]", "").replace("[WV2]", "").strip()
+                        _fc_log(cat, clean_line, level="INFO")
+                        if not saw_ready and ("Iniciando" in clean_line or "Abrindo" in clean_line or "readyState" in clean_line):
+                            saw_ready = True
+                            self._async_toast_sig.emit("WV2 ef\u00eamero ativo.", "ok", False)
+                err_txt = ""
+                if proc.stderr is not None:
+                    try:
+                        err_txt = (proc.stderr.read() or "").strip()
+                    except Exception:
+                        err_txt = ""
+                rc = proc.wait()
+                if rc not in (0, None):
+                    tail = err_txt.splitlines()
+                    msg = tail[-1][:220] if tail else f"c\u00f3digo {rc}"
+                    _fc_log("WV2-ERR", msg, level="ERROR")
+                    self._async_toast_sig.emit(f"WV2 ef\u00eamero falhou: {msg}", "danger", True)
+                elif not saw_ready:
+                    _fc_log("WV2", "Processo WV2 ef\u00eamero encerrado (c\u00f3digo 0).", level="INFO")
+            threading.Thread(target=_watch_wv2_logs, daemon=True).start()
+            if hasattr(self, "stream_proxy") and hasattr(self.stream_proxy, "watch_process"):
+                self.stream_proxy.watch_process(proc)
+            self.show_toast("Iniciando WV2 ef\u00eamero...", level="info", force=True)
+            return (True, "WV2 ef\u00eamero iniciado \u2014 acompanhe em Log da sess\u00e3o.")
+        except Exception as exc:
+            return (False, f"Falha ao abrir WV2 efêmero: {exc}")
 
     def _open_in_external_player(self, url: str | None = None):
         """Abre diálogo manual para enviar stream direto ou via proxy local seguro ao VLC."""
@@ -1299,14 +1694,23 @@ class BrowserWindow(QWidget):
             return
 
         captured = self.security.get_latest_media_url() if hasattr(self, "security") else None
+        captured_ref = (
+            self.security.get_latest_media_referer()
+            if hasattr(self, "security") and hasattr(self.security, "get_latest_media_referer")
+            else None
+        )
+        candidate_arg = (url or "").strip()
+        if candidate_arg and is_embed_player_url(candidate_arg):
+            candidate_arg = ""
+        initial_url = (captured or candidate_arg or "").strip()
         page_url = (self.view.url().toString() or "").strip()
-        initial_url = (captured or url or page_url or "").strip()
         parsed_page = urlsplit(page_url)
-        default_referer = (
+        fallback_referer = (
             f"{parsed_page.scheme}://{parsed_page.netloc}/"
             if parsed_page.scheme in ("http", "https") and parsed_page.netloc
             else ""
         )
+        default_referer = (captured_ref or fallback_referer).strip()
 
         dlg = QDialog(self)
         dlg.setWindowTitle("Extrator manual → VLC (proxy local)")
@@ -1317,33 +1721,131 @@ class BrowserWindow(QWidget):
 
         info = QLabel(
             "Cole a URL direta do stream (.mp4, .m3u8, videoplayback). "
-            "Se o navegador capturou uma mídia recente, ela já vem preenchida."
+            "Se o navegador capturou uma mídia real ao dar play, ela já vem preenchida."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
 
+        captured_list = (
+            list(reversed(self.security.last_media_urls))
+            if hasattr(self, "security") and hasattr(self.security, "last_media_urls")
+            else []
+        )
+        media_combo = None
+        if captured_list:
+            layout.addWidget(QLabel(f"Mídias capturadas nesta sessão ({len(captured_list)}):"))
+            media_combo = QComboBox()
+            for m_url in captured_list:
+                mp = urlsplit(m_url)
+                short_lbl = f"{mp.netloc}{mp.path}"
+                if len(short_lbl) > 72:
+                    short_lbl = short_lbl[:69] + "…"
+                media_combo.addItem(short_lbl, m_url)
+            layout.addWidget(media_combo)
+
+        embed_list = (
+            list(reversed(self.security.last_embed_urls))
+            if hasattr(self, "security") and hasattr(self.security, "last_embed_urls")
+            else []
+        )
+        embed_combo = None
+        if embed_list:
+            layout.addWidget(QLabel(f"Embeds / iframes detectados ({len(embed_list)}):"))
+            embed_row = QHBoxLayout()
+            embed_combo = QComboBox()
+            for e_url in embed_list:
+                ep = urlsplit(e_url)
+                elbl = f"{ep.netloc}{ep.path}"
+                if len(elbl) > 64:
+                    elbl = elbl[:61] + "..."
+                embed_combo.addItem(elbl, e_url)
+            embed_open_btn = QPushButton("Abrir na aba")
+            embed_open_btn.setToolTip("Abre o iframe fora da pagina pai para contornar X-Frame-Options.")
+            embed_row.addWidget(embed_combo, 1)
+            embed_row.addWidget(embed_open_btn)
+            layout.addLayout(embed_row)
+
+            def _pick_embed_to_fields():
+                picked = embed_combo.currentData()
+                if not picked:
+                    return
+                url_edit.setText(picked)
+                eref_map = getattr(self.security, "last_embed_referers", {})
+                if picked in eref_map:
+                    ref_edit.setText(eref_map[picked])
+
+            def _open_embed_in_tab():
+                picked = embed_combo.currentData()
+                if picked and picked.startswith(("http://", "https://")):
+                    self.view.setUrl(QUrl(picked))
+                    dlg.accept()
+
+            embed_combo.activated.connect(lambda _i: _pick_embed_to_fields())
+            embed_open_btn.clicked.connect(_open_embed_in_tab)
+
         layout.addWidget(QLabel("URL do stream (http/https):"))
         url_edit = QLineEdit(initial_url)
+        url_edit.setPlaceholderText("Dê play no vídeo primeiro ou cole .m3u8 / .mp4 / videoplayback")
         layout.addWidget(url_edit)
 
         layout.addWidget(QLabel("Referer opcional:"))
         ref_edit = QLineEdit(default_referer)
         layout.addWidget(ref_edit)
 
+        if media_combo is not None:
+            def _on_pick_media(idx: int):
+                picked = media_combo.itemData(idx)
+                if not picked:
+                    return
+                url_edit.setText(picked)
+                ref_map = getattr(self.security, "last_media_referers", {})
+                if picked in ref_map:
+                    ref_edit.setText(ref_map[picked])
+            media_combo.currentIndexChanged.connect(_on_pick_media)
+
         layout.addWidget(QLabel("Proxy HTTP upstream opcional (vazio = direto):"))
         proxy_edit = QLineEdit("")
-        proxy_edit.setPlaceholderText("ex.: host:porta")
+        proxy_edit.setPlaceholderText("ex.: host:porta (deixe vazio para videoplayback)")
         layout.addWidget(proxy_edit)
 
         use_local_proxy = QCheckBox("Usar servidor proxy local seguro (loopback + token)")
         use_local_proxy.setChecked(True)
         layout.addWidget(use_local_proxy)
 
-        status_lbl = QLabel("")
+        last_err = getattr(self.stream_proxy, "last_error", "") if hasattr(self, "stream_proxy") else ""
+        initial_status = (
+            "0 mídias reais capturadas — dê play no vídeo dentro do navegador e reabra este diálogo."
+            if not initial_url
+            else (f"Último erro do proxy: {last_err}" if last_err else "")
+        )
+        status_lbl = QLabel(initial_status)
         status_lbl.setWordWrap(True)
         layout.addWidget(status_lbl)
 
+        wv2_row = QHBoxLayout()
+        wv2_row.addWidget(QLabel("Alvo do WV2 efêmero:"))
+        wv2_target_combo = QComboBox()
+        wv2_target_combo.addItem("Página atual (recomendado p/ embeds)", "page")
+        wv2_target_combo.addItem("URL do campo (stream/proxy)", "field")
+        if embed_combo is not None:
+            wv2_target_combo.addItem("Embed selecionado", "embed")
+        wv2_row.addWidget(wv2_target_combo, 1)
+        layout.addLayout(wv2_row)
+
         btn_row = QHBoxLayout()
+        wv2_btn = QPushButton("WV2 efêmero")
+        wv2_btn.setToolTip("Abre URL/embed em janela isolada WebView2 (H.264/AAC + iframes) e apaga tudo ao fechar.")
+        btn_row.addWidget(wv2_btn)
+        ytdlp_btn = QPushButton("Resolver (yt-dlp)")
+        ytdlp_btn.setEnabled(bool(find_ytdlp()))
+        ytdlp_btn.setToolTip("Usa yt-dlp local sob demanda sem cookies nem cache em disco.")
+        btn_row.addWidget(ytdlp_btn)
+        test_btn = QPushButton("Testar conexão")
+        btn_row.addWidget(test_btn)
+        log_dlg_btn = QPushButton("Log")
+        log_dlg_btn.setToolTip("Abre o log da sess\u00e3o (erros, proxy, WV2, embeds).")
+        log_dlg_btn.clicked.connect(self.show_session_log_dialog)
+        btn_row.addWidget(log_dlg_btn)
         btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancelar")
         cancel_btn.clicked.connect(dlg.reject)
@@ -1353,23 +1855,145 @@ class BrowserWindow(QWidget):
         btn_row.addWidget(open_btn)
         layout.addLayout(btn_row)
 
+        class _DialogAsyncBridge(QObject):
+            done = Signal(str, object)
+
+        bridge = _DialogAsyncBridge(dlg)
+        _busy = {"active": False}
+
+        def _set_busy(active: bool, msg: str = ""):
+            _busy["active"] = active
+            for b in (ytdlp_btn, test_btn, open_btn):
+                try:
+                    b.setEnabled((not active) and (bool(find_ytdlp()) if b is ytdlp_btn else True))
+                except RuntimeError:
+                    return
+            if msg:
+                try:
+                    status_lbl.setText(msg)
+                except RuntimeError:
+                    return
+
+        def _run_async(kind: str, msg: str, fn):
+            if _busy["active"]:
+                return
+            _set_busy(True, msg)
+            def _worker():
+                try:
+                    payload = fn()
+                except Exception as exc:
+                    payload = {"ok": False, "detail": f"Erro: {exc}", "_exc": exc}
+                try:
+                    bridge.done.emit(kind, payload)
+                except RuntimeError:
+                    pass
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _on_async_done(kind: str, payload):
+            _set_busy(False)
+            try:
+                if not dlg.isVisible():
+                    return
+            except RuntimeError:
+                return
+            if kind == "test":
+                status_lbl.setText(str(payload.get("detail", "")))
+            elif kind == "ytdlp":
+                if payload.get("ok"):
+                    url_edit.setText(str(payload.get("url") or ""))
+                    if payload.get("referer"):
+                        ref_edit.setText(str(payload.get("referer")))
+                status_lbl.setText(str(payload.get("detail") or "Falha desconhecida no yt-dlp."))
+            elif kind == "submit":
+                if not payload.get("ok"):
+                    status_lbl.setText(str(payload.get("detail", "Stream inv?lido.")))
+                    return
+                raw_url = str(payload.get("raw_url") or "")
+                referer = str(payload.get("referer") or "")
+                up_proxy = str(payload.get("up_proxy") or "")
+                try:
+                    safe_url = validate_public_http_url(raw_url, resolve_dns=not bool(up_proxy))
+                    if use_local_proxy.isChecked():
+                        if hasattr(self.stream_proxy, "clear_error"):
+                            self.stream_proxy.clear_error()
+                        local_url = self.stream_proxy.register(safe_url, referer=referer, proxy_url=up_proxy)
+                        self._launch_vlc(local_url, player, "proxy local")
+                    else:
+                        self._launch_vlc(safe_url, player, "direto", referer=referer)
+                    dlg.accept()
+                except ValueError as exc:
+                    status_lbl.setText(f"Bloqueado: {exc}")
+                except Exception as exc:
+                    status_lbl.setText(f"Erro: {exc}")
+
+        bridge.done.connect(_on_async_done)
+
+        def _test_connection():
+            raw_url = url_edit.text().strip()
+            referer = ref_edit.text().strip()
+            up_proxy = proxy_edit.text().strip()
+            _run_async(
+                "test",
+                "Testando conex?o?",
+                lambda: self.stream_proxy.probe(raw_url, referer=referer, proxy_url=up_proxy),
+            )
+
         def _submit():
             raw_url = url_edit.text().strip()
             referer = ref_edit.text().strip()
             up_proxy = proxy_edit.text().strip()
-            try:
-                safe_url = validate_public_http_url(raw_url)
-                if use_local_proxy.isChecked():
-                    local_url = self.stream_proxy.register(safe_url, referer=referer, proxy_url=up_proxy)
-                    self._launch_vlc(local_url, player, "proxy local")
-                else:
-                    self._launch_vlc(safe_url, player, "direto")
-                dlg.accept()
-            except ValueError as exc:
-                status_lbl.setText(f"Bloqueado: {exc}")
-            except Exception as exc:
-                status_lbl.setText(f"Erro: {exc}")
+            if not raw_url:
+                status_lbl.setText("Cole uma URL de stream ou d? play no v?deo primeiro.")
+                return
+            def _do_probe():
+                res = self.stream_proxy.probe(raw_url, referer=referer, proxy_url=up_proxy)
+                return {
+                    **res,
+                    "raw_url": raw_url,
+                    "referer": referer,
+                    "up_proxy": up_proxy,
+                }
+            _run_async("submit", "Validando stream?", _do_probe)
 
+        def _resolve_ytdlp():
+            raw_target = (url_edit.text().strip() or page_url).strip()
+            referer = ref_edit.text().strip()
+            up_proxy = proxy_edit.text().strip()
+            if not raw_target:
+                status_lbl.setText("Nenhuma URL dispon?vel para resolver com yt-dlp.")
+                return
+            _run_async(
+                "ytdlp",
+                "Resolvendo com yt-dlp (modo privado, sem cookies/cache)?",
+                lambda: resolve_with_ytdlp(raw_target, referer=referer, proxy_url=up_proxy),
+            )
+
+        def _open_wv2():
+            mode = wv2_target_combo.currentData()
+            if mode == "page":
+                raw_target = page_url
+                use_lp = False
+            elif mode == "embed" and embed_combo is not None:
+                raw_target = str(embed_combo.currentData() or "").strip()
+                use_lp = False
+            else:
+                raw_target = (url_edit.text().strip() or page_url).strip()
+                use_lp = bool(use_local_proxy.isChecked())
+            referer = ref_edit.text().strip()
+            up_proxy = proxy_edit.text().strip()
+            ok, msg = self._launch_ephemeral_wv2(
+                raw_target,
+                referer=referer,
+                proxy_url=up_proxy,
+                use_local_proxy=use_lp,
+            )
+            status_lbl.setText(msg)
+            if ok:
+                dlg.accept()
+
+        wv2_btn.clicked.connect(_open_wv2)
+        ytdlp_btn.clicked.connect(_resolve_ytdlp)
+        test_btn.clicked.connect(_test_connection)
         open_btn.clicked.connect(_submit)
         dlg.exec()
 
@@ -2132,6 +2756,14 @@ class BrowserWindow(QWidget):
         video_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
         video_script.setRunsOnSubFrames(True)
         self.page.scripts().insert(video_script)
+
+        media_script = QWebEngineScript()
+        media_script.setName("frozen-cookies-media-capture")
+        media_script.setSourceCode(ENGINE_MEDIA_CAPTURE_JS)
+        media_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        media_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        media_script.setRunsOnSubFrames(True)
+        self.page.scripts().insert(media_script)
 
         self._adblock_script = QWebEngineScript()
         self._adblock_script.setName("frozen-cookies-cosmetic-adblock")
